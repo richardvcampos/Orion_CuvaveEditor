@@ -285,7 +285,7 @@ export const LandingPage: React.FC = () => {
     [activeScreen]
   );
 
-  const cloneCommands = `git clone ${GITHUB_CLONE_URL}\ncd orion-cube-studio\nnpm install && npm run dev`;
+  const cloneCommands = `git clone ${GITHUB_CLONE_URL}\ncd Orion_CuvaveEditor\nnpm install && npm run dev`;
 
   const handleCopyCommands = async () => {
     try {

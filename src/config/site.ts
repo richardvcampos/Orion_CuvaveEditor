@@ -14,7 +14,7 @@ const rawGithubUrl =
   typeof import.meta.env.VITE_GITHUB_URL === 'string' &&
   import.meta.env.VITE_GITHUB_URL.trim()
     ? import.meta.env.VITE_GITHUB_URL.trim().replace(/\/+$/, '')
-    : 'https://github.com/richardvcampos/orion-cube-studio';
+    : 'https://github.com/richardvcampos/Orion_CuvaveEditor';
 
 export const LIVE_APP_URL = rawLiveAppUrl;
 export const GITHUB_REPO_URL = rawGithubUrl;
