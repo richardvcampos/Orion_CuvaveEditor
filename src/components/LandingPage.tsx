@@ -420,15 +420,15 @@ export const LandingPage: React.FC = () => {
             </div>
 
             <div className="lg:col-span-6">
-              <div className="h-full min-h-[300px] sm:min-h-[350px] rounded-2xl overflow-hidden border border-[#1E2E28] bg-[#0D1512] flex flex-col">
-                <div className="flex-1 bg-white flex items-center justify-center p-4 sm:p-6">
+              <div className="h-full min-h-[280px] sm:min-h-[340px] rounded-2xl overflow-hidden border border-[#1E2E28] bg-[#0D1512] flex flex-col">
+                <div className="flex-1 bg-[#080C0B] overflow-hidden">
                   {!heroImgFailed ? (
                     <img
                       src={HERO_PEDAL_IMAGE}
-                      alt="Foto real da pedaleira Cuvave Cube Baby com os controles Volume, IR Cab, Reverb, Mix, FB, Time, Mod, Tone, Gain, Type e footswitches A, B e C"
+                      alt="Cuvave Cube Baby em estúdio com LEDs acesos, cabo P10 conectado e amplificador ao fundo"
                       referrerPolicy="no-referrer"
                       onError={() => setHeroImgFailed(true)}
-                      className="w-full max-h-[290px] sm:max-h-[320px] object-contain"
+                      className="w-full h-full object-cover object-center"
                     />
                   ) : (
                     <div className="w-full h-full min-h-[260px] flex flex-col items-center justify-center p-8 bg-[#0A110F] text-center">
