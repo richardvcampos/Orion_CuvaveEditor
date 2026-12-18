@@ -96,7 +96,7 @@ npm run build
 npm run preview
 ```
 
-### Deploy the Static Product Site (Vercel, GitHub Pages, Cloudflare Pages, Netlify)
+### Deploy the Static Product Site (GitHub Pages, Cloudflare Pages, Netlify)
 
 The product landing page builds into a **pure static site** (`npm run build:site` → `dist-site/`) with **no live Studio runtime** hosted on it. Instead, it routes visitors directly to:
 - **Test Online (Alpha):** the public Google AI Studio app URL (`VITE_LIVE_APP_URL`)
@@ -104,7 +104,6 @@ The product landing page builds into a **pure static site** (`npm run build:site
 
 Supported free static hosts:
 - **GitHub Pages (included):** Enable **Settings → Pages → Source: GitHub Actions**; `.github/workflows/pages.yml` builds and publishes `dist-site/` automatically.
-- **Vercel (included):** Import the repo — `vercel.json` automatically runs `npm run build:site` and serves `dist-site/`.
 - **Cloudflare Pages / Netlify:** Set Build command to `npm run build:site` and Output directory to `dist-site`.
 
 Optional environment variables: `VITE_LIVE_APP_URL` and `VITE_GITHUB_URL`.

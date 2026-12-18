@@ -6,7 +6,7 @@ import { defineConfig } from 'vite';
 
 /**
  * Dedicated Vite config to build ONLY the static product landing page into dist-site/index.html.
- * Compatible with Vercel, GitHub Pages (subpath-safe via base: './'), Cloudflare Pages, and Netlify.
+ * Compatible with GitHub Pages (subpath-safe via base: './'), Cloudflare Pages, and Netlify.
  */
 export default defineConfig({
   base: './',

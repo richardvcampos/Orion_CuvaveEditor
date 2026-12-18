@@ -23,7 +23,7 @@ import {
   cb2DefaultPreset,
   clampInt,
 } from '../core/protocol';
-import heroPedalImg from '../assets/images/cuvave_cube_baby_pedal_1797635432540.jpg';
+import heroPedalImg from '../assets/images/cuvave-cube-baby-real.jpg';
 import type { Cb2Preset, CustomIrSlot, OrionExtension } from '../types/cubebaby';
 import { AnalysisView } from './AnalysisView';
 import { MemoryMapView } from './MemoryMapView';
@@ -420,31 +420,33 @@ export const LandingPage: React.FC = () => {
             </div>
 
             <div className="lg:col-span-6">
-              <div className="relative h-full min-h-[280px] sm:min-h-[340px] rounded-2xl overflow-hidden border border-[#1E2E28] bg-[#0D1512]">
-                {!heroImgFailed ? (
-                  <img
-                    src={HERO_PEDAL_IMAGE}
-                    alt="Pedaleira compacta estilo Cuvave Cube Baby em alumínio preto fosco com 3 footswitches metálicos, LEDs verdes esmeralda e cabo USB conectado em bancada de estúdio"
-                    referrerPolicy="no-referrer"
-                    onError={() => setHeroImgFailed(true)}
-                    className="w-full h-full object-cover"
-                  />
-                ) : (
-                  <div className="w-full h-full min-h-[320px] flex flex-col items-center justify-center p-8 bg-gradient-to-br from-[#0E1815] via-[#0A110F] to-[#070B0A] text-center">
-                    <Sliders className="w-10 h-10 text-emerald-400 mb-3" />
-                    <div className="font-display font-bold text-lg text-[#ECFDF5]">
-                      ORION Cube Studio
+              <div className="h-full min-h-[300px] sm:min-h-[350px] rounded-2xl overflow-hidden border border-[#1E2E28] bg-[#0D1512] flex flex-col">
+                <div className="flex-1 bg-white flex items-center justify-center p-4 sm:p-6">
+                  {!heroImgFailed ? (
+                    <img
+                      src={HERO_PEDAL_IMAGE}
+                      alt="Foto real da pedaleira Cuvave Cube Baby com os controles Volume, IR Cab, Reverb, Mix, FB, Time, Mod, Tone, Gain, Type e footswitches A, B e C"
+                      referrerPolicy="no-referrer"
+                      onError={() => setHeroImgFailed(true)}
+                      className="w-full max-h-[290px] sm:max-h-[320px] object-contain"
+                    />
+                  ) : (
+                    <div className="w-full h-full min-h-[260px] flex flex-col items-center justify-center p-8 bg-[#0A110F] text-center">
+                      <Sliders className="w-10 h-10 text-emerald-400 mb-3" />
+                      <div className="font-display font-bold text-lg text-[#ECFDF5]">
+                        ORION Cube Studio
+                      </div>
+                      <p className="text-xs text-[#8FA89E] mt-1">
+                        Bancada Web MIDI SysEx &amp; DSP 48 kHz para Cuvave Cube Baby
+                      </p>
                     </div>
-                    <p className="text-xs text-[#8FA89E] mt-1">
-                      Bancada Web MIDI SysEx &amp; DSP 48 kHz para Cuvave Cube Baby
-                    </p>
-                  </div>
-                )}
+                  )}
+                </div>
 
-                <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#050807]/95 via-[#050807]/65 to-transparent p-5 sm:p-6">
+                <div className="bg-[#0B1210] border-t border-[#1E2E28] px-5 py-3.5">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono-tab">
                     <span className="text-[#E6F4EE] font-medium">
-                      Cuvave / Cube Baby Guitar · 0x4F06
+                      Cuvave Cube Baby Guitar · 0x4F06
                     </span>
                     <span className="text-emerald-300">Web MIDI SysEx + Áudio USB 48 kHz</span>
                   </div>
