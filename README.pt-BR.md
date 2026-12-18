@@ -94,6 +94,19 @@ npm run build
 npm run preview
 ```
 
+### Publicar o Site Estático do Produto (Vercel, GitHub Pages, Cloudflare Pages, Netlify)
+
+A landing page do produto é compilada como um **site 100% estático** (`npm run build:site` → `dist-site/`), **sem rodar o app do Studio** nessa hospedagem. Ela apenas apresenta o produto e roteia quem quiser:
+- **Testar Online (Alpha):** direto para o link público do app (`VITE_LIVE_APP_URL`)
+- **Baixar / Desenvolver / Contribuir:** direto para este repositório no GitHub (`VITE_GITHUB_URL`)
+
+Opções gratuitas já configuradas:
+- **GitHub Pages (já incluído):** Ative **Settings → Pages → Source: GitHub Actions**; o workflow `.github/workflows/pages.yml` publica `dist-site/` automaticamente.
+- **Vercel (já incluído):** Importe o repositório — o `vercel.json` roda `npm run build:site` e publica `dist-site/`.
+- **Cloudflare Pages / Netlify:** Configure Build command como `npm run build:site` e Output directory como `dist-site`.
+
+Variáveis opcionais: `VITE_LIVE_APP_URL` e `VITE_GITHUB_URL`.
+
 ---
 
 ## Limitações Conhecidas desta Versão Alpha

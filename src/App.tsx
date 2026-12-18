@@ -1924,7 +1924,7 @@ export default function App() {
       <header className="sticky top-0 z-30 bg-[#0B0E14]/95 backdrop-blur border-b border-[#252E3F]">
         <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-8 h-8 rounded-lg bg-amber-500 text-[#0B0E14] font-display font-bold flex items-center justify-center text-sm shrink-0">
+            <div className="w-8 h-8 rounded-lg bg-emerald-500 text-[#05120D] font-display font-bold flex items-center justify-center text-sm shrink-0">
               OR
             </div>
             <div className="min-w-0">

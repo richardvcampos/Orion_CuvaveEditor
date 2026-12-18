@@ -20,8 +20,9 @@
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
     "build": "vite build",
+    "build:site": "vite build --config vite.site.config.ts",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
+    "clean": "rm -rf dist dist-site server.js",
     "lint": "tsc --noEmit"
   },
   "dependencies": {
