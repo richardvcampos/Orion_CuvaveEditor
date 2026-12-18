@@ -1,0 +1,6 @@
+{
+  "name": "ORION Cube Studio",
+  "description": "Bancada de engenharia reversa, análise por situação, Studio DSP linear 48 kHz e console Web MIDI SysEx seguro para Cube Baby.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
