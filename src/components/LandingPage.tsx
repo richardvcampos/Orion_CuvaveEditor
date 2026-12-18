@@ -23,7 +23,7 @@ import {
   cb2DefaultPreset,
   clampInt,
 } from '../core/protocol';
-import heroPedalImg from '../assets/images/orion_cube_hero_pedal_1797621637097.jpg';
+import heroPedalImg from '../assets/images/cuvave_cube_baby_pedal_1797635432540.jpg';
 import type { Cb2Preset, CustomIrSlot, OrionExtension } from '../types/cubebaby';
 import { AnalysisView } from './AnalysisView';
 import { MemoryMapView } from './MemoryMapView';
