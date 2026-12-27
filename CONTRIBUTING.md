@@ -1,6 +1,6 @@
 # Contributing to ORION Cube Studio (Alpha)
 
-Thank you for your interest in contributing to **ORION Cube Studio**! Because this project is in **Alpha** (`v0.1.0-alpha.1`) and communicates directly with physical guitar pedals over Web MIDI SysEx, we prioritize **hardware safety**, **protocol accuracy**, and **reproducible testing**.
+Thank you for your interest in contributing to **ORION Cube Studio**! Because this project is in **Alpha** (`v0.2.0-alpha`) and communicates directly with physical guitar pedals over Web MIDI SysEx, we prioritize **hardware safety**, **protocol accuracy**, and **reproducible testing**.
 
 ---
 

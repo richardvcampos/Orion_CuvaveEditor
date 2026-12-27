@@ -55,7 +55,7 @@ export interface Translations {
 
 export const TRANSLATIONS: Record<Locale, Translations> = {
   'pt-BR': {
-    appSubtitle: 'v0.1.0-alpha.1 · 48 kHz Estéreo · Web MIDI SysEx (Cuvave)',
+    appSubtitle: 'v0.2.0-alpha · 48 kHz Estéreo · Web MIDI SysEx (Cuvave)',
     alphaTooltip: 'Versão Alpha — uso experimental em hardware real',
     navStudio: 'Studio Linear',
     navAnalysis: 'Análise (11)',
@@ -106,7 +106,7 @@ export const TRANSLATIONS: Record<Locale, Translations> = {
     onbDismiss: 'Ocultar guia',
   },
   en: {
-    appSubtitle: 'v0.1.0-alpha.1 · 48 kHz Stereo · Web MIDI SysEx (Cuvave)',
+    appSubtitle: 'v0.2.0-alpha · 48 kHz Stereo · Web MIDI SysEx (Cuvave)',
     alphaTooltip: 'Alpha release — experimental use on physical hardware',
     navStudio: 'Linear Studio',
     navAnalysis: 'Analysis (11)',

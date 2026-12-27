@@ -5,7 +5,9 @@ import {
   dspEngine,
   type AudioDiagnostics,
   type AudioLatencyHint,
+  type AudioOutputDevice,
   type EngineMeters,
+  type RoundTripProbeResult,
 } from './audio/dspEngine';
 import {
   deleteCustomIrSlot,
@@ -233,17 +235,35 @@ export default function App() {
   const [latencyHint, setLatencyHint] = useState<AudioLatencyHint>(() => {
     try {
       const saved = localStorage.getItem('orion_audio_latency_hint');
-      if (saved === 'interactive' || saved === 'balanced' || saved === 'playback') {
+      if (
+        saved === 'ultra-low' ||
+        saved === 'interactive' ||
+        saved === 'balanced' ||
+        saved === 'playback'
+      ) {
         return saved;
       }
     } catch {
       // ignore storage errors
     }
-    return 'interactive';
+    return 'ultra-low';
   });
   const [audioDiagnostics, setAudioDiagnostics] = useState<AudioDiagnostics>(() =>
     dspEngine.getAudioDiagnostics()
   );
+  const [audioOutputs, setAudioOutputs] = useState<AudioOutputDevice[]>([]);
+  const [selectedAudioOutputId, setSelectedAudioOutputId] = useState<string>(() => {
+    try {
+      return localStorage.getItem('orion_audio_output_id') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [sinkSelectionSupported, setSinkSelectionSupported] = useState<boolean>(() =>
+    dspEngine.supportsSinkSelection()
+  );
+  const [roundTripBusy, setRoundTripBusy] = useState(false);
+  const [roundTripProbe, setRoundTripProbe] = useState<RoundTripProbeResult | null>(null);
 
   // Web MIDI SysEx state
   const midiSupported =
@@ -380,14 +400,20 @@ export default function App() {
     dspEngine.update(activePreset, studio.orion, studio.masterGlobal, studio.saidaMono, irSlots);
   }, [activePreset, studio.orion, studio.masterGlobal, studio.saidaMono, irSlots]);
 
-  // Poll meters at ~15 fps only while audio is active
+  // Poll meters at ~15 fps only while audio is active (and refresh latency diagnostics every ~530ms)
   useEffect(() => {
     if (!isPlaying) {
       setMeters(ZERO_METERS);
       return;
     }
+    let tick = 0;
+    setAudioDiagnostics(dspEngine.getAudioDiagnostics());
     const id = window.setInterval(() => {
       setMeters(dspEngine.readMeters());
+      tick += 1;
+      if (tick % 8 === 0) {
+        setAudioDiagnostics(dspEngine.getAudioDiagnostics());
+      }
     }, 66);
     return () => window.clearInterval(id);
   }, [isPlaying]);
@@ -609,8 +635,24 @@ export default function App() {
 
   useEffect(() => {
     void syncCuvaveAudioInput(true);
+    const refreshOutputs = () => {
+      void dspEngine.listAudioOutputs().then((outs) => {
+        setAudioOutputs(outs);
+        setSinkSelectionSupported(dspEngine.supportsSinkSelection());
+      });
+    };
+    refreshOutputs();
+    try {
+      const savedOut = localStorage.getItem('orion_audio_output_id') || '';
+      if (savedOut) {
+        void dspEngine.setOutputSinkId(savedOut);
+      }
+    } catch {
+      // ignore storage errors
+    }
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.addEventListener) return;
     const onDevChange = () => {
+      refreshOutputs();
       if (!manualDisconnectRef.current) {
         void syncCuvaveAudioInput(false);
       }
@@ -707,6 +749,34 @@ export default function App() {
       // ignore storage errors
     }
   }, []);
+
+  const handleSelectAudioOutput = useCallback(async (deviceId: string) => {
+    setSelectedAudioOutputId(deviceId);
+    try {
+      if (deviceId) {
+        localStorage.setItem('orion_audio_output_id', deviceId);
+      } else {
+        localStorage.removeItem('orion_audio_output_id');
+      }
+    } catch {
+      // ignore storage errors
+    }
+    await dspEngine.setOutputSinkId(deviceId);
+    setSinkSelectionSupported(dspEngine.supportsSinkSelection());
+    setAudioDiagnostics(dspEngine.getAudioDiagnostics());
+  }, []);
+
+  const handleMeasureRoundTripLatency = useCallback(async () => {
+    if (roundTripBusy) return;
+    setRoundTripBusy(true);
+    setRoundTripProbe(null);
+    try {
+      const res = await dspEngine.measureRoundTripLatency();
+      setRoundTripProbe(res);
+    } finally {
+      setRoundTripBusy(false);
+    }
+  }, [roundTripBusy]);
 
   const handleTapTempo = useCallback(() => {
     const now = performance.now();
@@ -2846,6 +2916,13 @@ export default function App() {
             latencyHint={latencyHint}
             onChangeLatencyHint={handleChangeLatencyHint}
             audioDiagnostics={audioDiagnostics}
+            audioOutputs={audioOutputs}
+            selectedAudioOutputId={selectedAudioOutputId}
+            onSelectAudioOutput={(id) => void handleSelectAudioOutput(id)}
+            sinkSelectionSupported={sinkSelectionSupported}
+            roundTripBusy={roundTripBusy}
+            roundTripProbe={roundTripProbe}
+            onMeasureRoundTripLatency={() => void handleMeasureRoundTripLatency()}
             isPlaying={isPlaying}
             liveInput={liveInput}
             audioInputs={audioInputs}

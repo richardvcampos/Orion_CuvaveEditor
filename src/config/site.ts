@@ -1,4 +1,4 @@
-export const APP_VERSION = 'v0.1.0-alpha.1';
+export const APP_VERSION = 'v0.2.0-alpha';
 
 const rawLiveAppUrl =
   typeof import.meta !== 'undefined' &&

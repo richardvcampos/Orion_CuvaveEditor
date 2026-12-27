@@ -1,9 +1,9 @@
-# Project Status & Engineering Roadmap (`v0.1.0-alpha.1`)
+# Project Status & Engineering Roadmap (`v0.2.0-alpha`)
 
 > **Purpose:** Single source of truth tracking **what is already implemented**, **what has been verified on real hardware vs. build-only**, **non-regression invariants**, and **what remains to be done** across Alpha, Beta, and future releases of **ORION Cube Studio**.
 >
 > **Last Updated:** 2026-12-27  
-> **Current Release:** `v0.1.0-alpha.1` (Public Alpha — Phase P0 approved)  
+> **Current Release:** `v0.2.0-alpha` (Public Alpha — Phases P0–P3 verified on `0x4F06`)  
 > **Repository:** `https://github.com/richardvcampos/Orion_CuvaveEditor`  
 > **Static Product Site (GitHub Pages):** `https://richardvcampos.github.io/Orion_CuvaveEditor/`
 
@@ -42,10 +42,11 @@
 ### 2.3 Repository, Documentation, CI & Public Product Website
 | Item | Status | Notes |
 | --- | --- | --- |
-| Bilingual Alpha documentation (`README.md`, `README.pt-BR.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE`) | **DONE** | Explicit Alpha warnings (`v0.1.0-alpha.1`) across docs, HTML metadata, and Studio header. |
-| Technical docs (`docs/PROTOCOL.md`, `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`) | **DONE** | Covers `mem 0/4/5`, `0x11/0x22/0x23`, safety rules, and SPA/site split. |
+| Zero-latency `AudioWorklet` compressor, `ultra-low` (3 ms) mode, `setSinkId` output picker & loopback latency probe | **IMPLEMENTED (BUILD/UNIT VERIFIED)** | Eliminates the browser's `+6.0 ms` compressor look-ahead with automatic fallback, caches Cab/Reverb IR buffers, prevents `ctx.resume()` autoplay deadlock, and measures round-trip latency via cross-correlation. On Linux PipeWire, OS quantum (`clock.force-quantum 128/256`) governs lower bounds. |
+| Bilingual Alpha documentation (`README.md`, `README.pt-BR.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE`) | **DONE** | Explicit Alpha warnings (`v0.2.0-alpha`) across docs, HTML metadata, and Studio header. |
+| Technical docs (`docs/PROTOCOL.md`, `docs/ARCHITECTURE.md`, `docs/RECOVERY_P3.md`, `docs/ROADMAP.md`) | **DONE** | Covers `mem 0/4/5`, `0x11/0x21/0x22/0x23`, Mode C recovery (`301a:2800`), safety rules, and SPA/site split. |
 | GitHub templates (`.github/ISSUE_TEMPLATE/*`, `PULL_REQUEST_TEMPLATE.md`) | **DONE** | Includes dedicated Hardware Compatibility Report template. |
-| Automated unit test suite (`tests/protocol.test.ts` + `tests/irFlashPrep.test.ts` via `npm test`) | **DONE** | 26 tests covering `enc7`/`dec7`, `sum8inv`, SysEx framing, `0x11`/`0x2100`/`0x3000`, `mem 5` A/B/C round-trip/hardware-step bijection/bypass/diff/duplicate/swap/single-slot merge, Cuvave-only filters, hardware variant registry gating, i18n parity, P3 IR flash sector inspection/512-float32 codec/validator, and Gate 4 single-slot `0x21`/`0x22` whitelists & readback verification. |
+| Automated unit test suite (`tests/*.test.ts` via `npm test`) | **DONE** | 33 tests across 8 suites covering SysEx framing, `mem 5` codec/guards, Cuvave-only filters, hardware registry gating, i18n parity, P3 IR flash codec/whitelists, zero-latency compressor DSP math, and round-trip cross-correlation latency detection. |
 | GitHub Actions CI (`.github/workflows/ci.yml`) | **DONE** | Runs `npm install`, `npm run lint`, `npm test`, `npm run build`, and `npm run build:site`. |
 | Pure Static Product Landing Page (`landing.html`, `vite.site.config.ts` → `dist-site/`) | **DONE (LIVE ON GITHUB PAGES)** | Dark obsidian/emerald aesthetic, real Cuvave Cube Baby studio photo, all 5 real interactive interface screens, zero live MIDI/audio runtime; routes **Testar Online** to Google AI Studio and **Baixar / Contribuir** to GitHub. |
 | GitHub Pages automated deployment (`.github/workflows/pages.yml`) | **DONE (LIVE ON GITHUB PAGES)** | Published free at `https://richardvcampos.github.io/Orion_CuvaveEditor/`. |

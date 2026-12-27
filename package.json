@@ -1,7 +1,7 @@
 {
   "name": "orion-cube-studio",
   "private": true,
-  "version": "0.1.0-alpha.1",
+  "version": "0.2.0-alpha",
   "description": "ALPHA — Web MIDI SysEx editor, 48 kHz live DSP studio, and reverse-engineering workbench for M-Vave / Cuvave Cube Baby.",
   "license": "MIT",
   "keywords": [

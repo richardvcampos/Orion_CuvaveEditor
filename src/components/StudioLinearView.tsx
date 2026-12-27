@@ -37,7 +37,9 @@ import {
   decodeWavTo512Taps,
   type AudioDiagnostics,
   type AudioLatencyHint,
+  type AudioOutputDevice,
   type EngineMeters,
+  type RoundTripProbeResult,
 } from '../audio/dspEngine';
 import type {
   Cb2Preset,
@@ -76,6 +78,13 @@ interface StudioLinearViewProps {
   latencyHint?: AudioLatencyHint;
   onChangeLatencyHint?: (hint: AudioLatencyHint) => void;
   audioDiagnostics?: AudioDiagnostics;
+  audioOutputs?: AudioOutputDevice[];
+  selectedAudioOutputId?: string;
+  onSelectAudioOutput?: (deviceId: string) => void;
+  sinkSelectionSupported?: boolean;
+  roundTripBusy?: boolean;
+  roundTripProbe?: RoundTripProbeResult | null;
+  onMeasureRoundTripLatency?: () => void;
   isPlaying: boolean;
   liveInput: boolean;
   audioInputs: { deviceId: string; label: string }[];
@@ -139,9 +148,16 @@ export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
   irSlots,
   onUpdateIrSlot,
   onResetIrSlot,
-  latencyHint = 'interactive',
+  latencyHint = 'ultra-low',
   onChangeLatencyHint,
   audioDiagnostics,
+  audioOutputs = [],
+  selectedAudioOutputId = '',
+  onSelectAudioOutput,
+  sinkSelectionSupported = false,
+  roundTripBusy = false,
+  roundTripProbe = null,
+  onMeasureRoundTripLatency,
   isPlaying,
   liveInput,
   audioInputs,
@@ -1160,6 +1176,7 @@ export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
                       }
                       className="w-full bg-[#0B0E14] border border-[#252E3F] rounded-lg px-3 py-2 text-xs text-[#F1F5F9]"
                     >
+                      <option value="ultra-low">Ultra-baixa (3 ms · sem oversampling)</option>
                       <option value="interactive">Mínima (interactive · tocar ao vivo)</option>
                       <option value="balanced">Equilibrada (balanced · menos estalos)</option>
                       <option value="playback">Estável (playback · maior folga)</option>
@@ -1167,12 +1184,27 @@ export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
                   </label>
 
                   <div className="text-[11px] font-mono-tab text-[#8E9BAE] bg-[#0B0E14] border border-[#252E3F] rounded-lg px-2.5 py-2 space-y-0.5">
-                    <div className="text-[#CBD5E1]">
-                      Saída: monitor/fone padrão do sistema ·{' '}
-                      {Math.round((audioDiagnostics?.sampleRate ?? 48000) / 1000)} kHz
+                    <div className="flex items-center justify-between text-[#CBD5E1]">
+                      <span>
+                        Saída: {Math.round((audioDiagnostics?.sampleRate ?? 48000) / 1000)} kHz ·
+                        OS: {audioDiagnostics?.oversampleMode === 'none' ? 'direto' : '2x'}
+                      </span>
+                      {audioDiagnostics?.totalLatencyMs != null && (
+                        <span
+                          className={
+                            audioDiagnostics.totalLatencyMs <= 16
+                              ? 'text-emerald-400 font-semibold'
+                              : audioDiagnostics.totalLatencyMs <= 28
+                              ? 'text-amber-300 font-semibold'
+                              : 'text-red-400 font-semibold'
+                          }
+                        >
+                          Total ~{audioDiagnostics.totalLatencyMs.toFixed(1)} ms
+                        </span>
+                      )}
                     </div>
                     <div>
-                      Latência base:{' '}
+                      Base:{' '}
                       {audioDiagnostics?.baseLatencyMs != null
                         ? `${audioDiagnostics.baseLatencyMs.toFixed(1)} ms`
                         : '--'}
@@ -1180,8 +1212,85 @@ export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
                       {audioDiagnostics?.outputLatencyMs != null
                         ? `${audioDiagnostics.outputLatencyMs.toFixed(1)} ms`
                         : '--'}
+                      {audioDiagnostics?.captureLatencyMs != null
+                        ? ` · cap: ${audioDiagnostics.captureLatencyMs.toFixed(1)} ms`
+                        : ''}
                     </div>
+                    {audioDiagnostics?.state === 'suspended' && (
+                      <div className="text-amber-300 font-medium">
+                        Áudio pausado pelo navegador — clique em qualquer lugar da tela para liberar.
+                      </div>
+                    )}
+                    {audioDiagnostics?.compressorMode === 'worklet-zero-latency' && (
+                      <div className="text-emerald-400/90">
+                        Compressor ativo: 0.0 ms (AudioWorklet zero-latência)
+                      </div>
+                    )}
+                    {audioDiagnostics?.compressorMode === 'native-fallback' &&
+                      (audioDiagnostics?.compressorLookaheadMs ?? 0) > 0 && (
+                        <div className="text-amber-300/90">
+                          Compressor fallback: +{audioDiagnostics!.compressorLookaheadMs.toFixed(1)} ms
+                          (look-ahead nativo do navegador)
+                        </div>
+                      )}
                   </div>
+
+                  {onSelectAudioOutput && (
+                    <label className="block space-y-1 pt-1">
+                      <span className="text-xs text-[#8E9BAE]">
+                        Saída de Áudio (monitor/fone)
+                      </span>
+                      <select
+                        aria-label="Saída de Áudio"
+                        value={selectedAudioOutputId}
+                        disabled={!sinkSelectionSupported}
+                        onChange={(e) => onSelectAudioOutput(e.target.value)}
+                        className="w-full bg-[#0B0E14] border border-[#252E3F] rounded-lg px-3 py-2 text-xs text-[#F1F5F9] disabled:opacity-50"
+                      >
+                        <option value="">Padrão do sistema</option>
+                        {audioOutputs
+                          .filter((o) => o.deviceId && o.deviceId !== 'default' && o.deviceId !== 'communications')
+                          .map((out, idx) => (
+                            <option key={out.deviceId} value={out.deviceId}>
+                              {out.label || `Saída de áudio ${idx + 1}`}
+                            </option>
+                          ))}
+                      </select>
+                      {!sinkSelectionSupported && (
+                        <span className="block text-[10px] text-[#64748B]">
+                          Seleção de saída disponível no Chrome/Edge desktop.
+                        </span>
+                      )}
+                    </label>
+                  )}
+
+                  {onMeasureRoundTripLatency && (
+                    <div className="space-y-1.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={onMeasureRoundTripLatency}
+                        disabled={!liveInput || roundTripBusy}
+                        className="w-full px-3 py-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 disabled:opacity-40 text-xs font-medium text-cyan-200 transition-colors"
+                      >
+                        {roundTripBusy
+                          ? 'Medindo ida-e-volta...'
+                          : 'Medir latência real (loopback)'}
+                      </button>
+                      {roundTripProbe && (
+                        <div
+                          className={`text-[11px] font-mono-tab rounded-lg px-2.5 py-1.5 border ${
+                            roundTripProbe.ok
+                              ? roundTripProbe.latencyMs != null && roundTripProbe.latencyMs <= 16
+                                ? 'bg-emerald-950/30 border-emerald-500/30 text-emerald-300'
+                                : 'bg-amber-950/30 border-amber-500/30 text-amber-200'
+                              : 'bg-[#0B0E14] border-[#252E3F] text-[#94A3B8]'
+                          }`}
+                        >
+                          {roundTripProbe.message}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
             </div>

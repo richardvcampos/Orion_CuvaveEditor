@@ -1,6 +1,6 @@
 # Cuvave / M-Vave Cube Baby Web MIDI SysEx Protocol (Alpha Notes)
 
-> **ALPHA SPECIFICATION (`v0.1.0-alpha.1`):** This document describes the reverse-engineered Web MIDI SysEx protocol implemented in `src/core/protocol.ts`. It has been empirically verified on **Cuvave / M-Vave Cube Baby Guitar (`0x4F06`)**. Other firmware builds or variants may differ.
+> **ALPHA SPECIFICATION (`v0.2.0-alpha`):** This document describes the reverse-engineered Web MIDI SysEx protocol implemented in `src/core/protocol.ts`. It has been empirically verified on **Cuvave / M-Vave Cube Baby Guitar (`0x4F06`)**. Other firmware builds or variants may differ.
 
 ---
 

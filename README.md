@@ -1,10 +1,10 @@
-# ORION Cube Studio (`v0.1.0-alpha.1`)
+# ORION Cube Studio (`v0.2.0-alpha`)
 
 > **STATUS: ALPHA SOFTWARE (EXPERIMENTAL)**
 >
-> This project is in an **early Alpha stage** (`v0.1.0-alpha.1`). Features, protocol mappings, and UI workflows are under active development and may change without notice.
+> This project is in an **Alpha stage** (`v0.2.0-alpha`). Features, protocol mappings, and UI workflows are under active development and may change without notice.
 >
-> **Hardware Safety Notice:** Always export a full Flash/Data backup before writing presets to your physical pedal. Destructive Flash erase opcodes (`0x21`, `0x24`) are blocked at the protocol layer, and only verified `mem 5` preset writes and USB Loopback toggles are enabled, **but you use this Alpha software with physical hardware at your own risk.**
+> **Hardware Safety Notice:** Always export a full Flash/Data backup before writing presets or IRs to your physical pedal. Opcode `0x24` and raw/manual `0x21` remain hard-blocked in the generic SysEx console; only verified `mem 5` preset writes, USB Loopback toggles, and the gated single-slot IR writer (`0x4F06`, `0x69000..0x70FFF` with automatic 4 KB pre-write `.bin` backup + byte-by-byte readback) are enabled — **you use this Alpha software with physical hardware at your own risk.**
 
 [🇧🇷 Ler em Português (Brasil)](README.pt-BR.md) · [Status & Roadmap](docs/ROADMAP.md) · [Protocol Notes (Alpha)](docs/PROTOCOL.md) · [Architecture](docs/ARCHITECTURE.md) · [Changelog](CHANGELOG.md) · [Security & Hardware Safety](SECURITY.md)
 
@@ -29,9 +29,10 @@ Because this is an **Alpha** build, features are separated by what has been veri
 | Live editing (`LIVE` mode) with real-time sync to pedal (`mem 5`) | **Alpha — Tested** | Live parameter changes mirror to the pedal when unlocked in `LIVE` mode. |
 | Permanent save to pedal slots `A / B / C` (`mem 5`) | **Alpha — Tested** | Includes inline confirmation bar, pre-write snapshot backup, and 48-byte readback verification. |
 | USB Loopback toggle (`mem 0 @0x3000`) | **Alpha — Tested** | Controls hardware USB loopback monitoring directly from the Studio or MIDI console. |
-| 48 kHz Live Guitar DSP Engine & Minimum-Phase IR Loader | **Alpha — Experimental** | Real-time Web Audio monitoring chain with 48 kHz resampling and minimum-phase IR conversion. |
+| 48 kHz Live Guitar DSP Engine & Minimum-Phase IR Loader | **Alpha — Tested** | Real-time Web Audio monitoring chain with `ultra-low` (3 ms) mode, zero-latency `AudioWorklet` compressor (with fallback), `setSinkId` output picker, and loopback latency probe. |
+| Single-slot IR Flash Write (`IR 1..8`, `0x69000..0x70FFF`) | **Alpha — Verified (`0x4F06`)** | Direct **Gravar no Pedal (IR X)** inside **IR CAB**: automatic 4 KB pre-write `.bin` backup, whitelisted `0x21`/`0x22`, mandatory 4,096 B byte-by-byte readback, and one-click restore. |
 | Read-only Flash & Data Backup (`0x23`) + Variant Probe | **Alpha — Tested** | Exports verified SHA-256 / CRC-16 dumps without modifying Flash memory. |
-| Other Cube Baby variants (Bass, Acoustic, Blackbox, etc.) | **Untested / Experimental** | Only tested on **Cube Baby Guitar (`0x4F06`)**. Please submit a [Hardware Report](.github/ISSUE_TEMPLATE/hardware_report.md) if you test another variant. |
+| Other Cube Baby variants (Bass, Acoustic, Blackbox, etc.) | **Untested / Read-Only** | Automatically locked read-only when `0x2100` reports an unverified chip ID. Only tested on **Cube Baby Guitar (`0x4F06`)**. Please submit a [Hardware Report](.github/ISSUE_TEMPLATE/hardware_report.md) if you test another variant. |
 
 ---
 
@@ -150,10 +151,10 @@ Optional environment variables: `VITE_LIVE_APP_URL` and `VITE_GITHUB_URL`.
 
 ## Known Alpha Limitations
 
-1. **Single Verified Hardware Variant:** Confirmed on Cube Baby Guitar (`0x4F06`). Other M-Vave / Cuvave hardware revisions may expose different MIDI port names, memory offsets, or SysEx responses.
-2. **Browser Compatibility:** Requires a desktop Chromium-based browser with Web MIDI SysEx enabled. Mobile browsers generally do not support Web MIDI SysEx.
-3. **Custom IRs & ORION Pre-FX:** Custom IRs and ORION pre-FX stages run in the browser's 48 kHz Web Audio DSP engine; flashing custom IR binaries directly into pedal Flash memory is intentionally **not** enabled in this Alpha release for hardware safety.
-4. **UI Language:** The application interface is currently in **Brazilian Portuguese (`pt-BR`)**. Internationalization (i18n) is planned for a future release.
+1. **Single Verified Hardware Variant:** Confirmed on Cube Baby Guitar (`0x4F06`). Other M-Vave / Cuvave hardware revisions are automatically kept read-only until verified.
+2. **Browser Compatibility:** Requires a desktop Chromium-based browser with Web MIDI SysEx enabled. Output selection (`setSinkId`) is desktop Chrome/Edge only; mobile browsers generally do not support Web MIDI SysEx.
+3. **Browser Monitoring Latency (Linux):** Browser-side DSP monitoring is intended for tone/IR auditioning; Linux PipeWire/PulseAudio defaults (`1024` samples) add ~40–60 ms unless lowered (`pw-metadata -n settings 0 clock.force-quantum 128`). Live zero-latency playing runs directly on the pedal hardware after saving presets/IRs.
+4. **UI Language:** Bilingual interface (**Brazilian Portuguese `pt-BR` / English `en`**) with persisted switcher.
 
 ---
 

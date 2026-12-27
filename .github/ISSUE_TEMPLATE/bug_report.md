@@ -23,7 +23,7 @@ What you expected to happen.
 What actually happened (include error messages from the UI or browser DevTools console).
 
 ## Environment
-- **App Version:** `v0.1.0-alpha.1`
+- **App Version:** `v0.2.0-alpha`
 - **OS:** (e.g., Ubuntu 24.04 / Windows 11 / macOS 15)
 - **Browser & Version:** (e.g., Chrome 131 / Edge 131)
 - **Pedal Model:** (e.g., Cuvave Cube Baby Guitar `0x4F06` / None)

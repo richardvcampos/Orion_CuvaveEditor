@@ -1,4 +1,4 @@
-# Architecture Overview (Alpha — `v0.1.0-alpha.1`)
+# Architecture Overview (Alpha — `v0.2.0-alpha`)
 
 > **ALPHA ARCHITECTURE:** ORION Cube Studio is a client-side Single Page Application (SPA) built with **React 19**, **TypeScript**, **Vite 8**, and **Tailwind CSS 4**. All Web MIDI SysEx communication and 48 kHz Web Audio DSP processing execute 100% locally in the user's browser with zero backend dependency.
 

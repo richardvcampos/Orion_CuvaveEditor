@@ -2,7 +2,7 @@
 
 ## Alpha Software Warning
 
-**ORION Cube Studio** (`v0.1.0-alpha.1`) is experimental **Alpha** software that exchanges low-level Web MIDI SysEx packets with physical Cuvave / M-Vave Cube Baby hardware. While multiple layers of defensive checks are built in, **all use with physical hardware is at the user's own risk.**
+**ORION Cube Studio** (`v0.2.0-alpha`) is experimental **Alpha** software that exchanges low-level Web MIDI SysEx packets with physical Cuvave / M-Vave Cube Baby hardware. While multiple layers of defensive checks are built in, **all use with physical hardware is at the user's own risk.**
 
 ---
 

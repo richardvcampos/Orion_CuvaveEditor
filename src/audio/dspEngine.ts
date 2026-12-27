@@ -1,5 +1,25 @@
 import { cb2DelayEffectiveMs, cb2SanitizeOrder } from '../core/protocol';
 import type { Cb2Preset, CustomIrSlot, DriveModelId, OrionExtension } from '../types/cubebaby';
+import {
+  ZERO_LATENCY_COMP_PROCESSOR_NAME,
+  ensureZeroLatencyCompWorklet,
+} from './zeroLatencyCompWorklet';
+import {
+  findRoundTripLatencyMs,
+  generateProbeBurst,
+  type RoundTripProbeResult,
+} from './latencyProbe';
+
+export type { RoundTripProbeResult };
+
+export interface AudioOutputDevice {
+  deviceId: string;
+  label: string;
+}
+
+type SinkAudioContext = AudioContext & {
+  setSinkId?: (sinkId: string) => Promise<void>;
+};
 
 export type RiffStyle = 'clean-arpeggio' | 'crunch-chords' | 'higain-riff' | 'bass-octave';
 
@@ -589,26 +609,45 @@ type LiveUpdater = (
   immediate: boolean
 ) => void;
 
-export type AudioLatencyHint = 'interactive' | 'balanced' | 'playback';
+export type AudioLatencyHint = 'ultra-low' | 'interactive' | 'balanced' | 'playback';
+
+export type CompressorMode = 'off' | 'worklet-zero-latency' | 'native-fallback';
 
 export interface AudioDiagnostics {
   sampleRate: number;
   latencyHint: AudioLatencyHint;
   baseLatencyMs: number | null;
   outputLatencyMs: number | null;
+  captureLatencyMs: number | null;
+  compressorLookaheadMs: number;
+  compressorMode: CompressorMode;
+  oversampleMode: 'none' | '2x';
+  totalLatencyMs: number | null;
   state: AudioContextState | 'uninitialized';
+}
+
+const COMP_LOOKAHEAD_MS = 6.0;
+
+function resolveCtxLatencyHint(hint: AudioLatencyHint): AudioContextLatencyCategory | number {
+  return hint === 'ultra-low' ? 0.003 : hint;
 }
 
 export class OrionDspEngine {
   private ctx: AudioContext | null = null;
-  private latencyHint: AudioLatencyHint = 'interactive';
+  private compWorkletReady = false;
+  private compWorkletCtx: AudioContext | null = null;
+  private sinkId = '';
+  private latencyHint: AudioLatencyHint = 'ultra-low';
   private sourceNode: AudioBufferSourceNode | null = null;
   private liveStream: MediaStream | null = null;
   private liveSourceNode: MediaStreamAudioSourceNode | null = null;
+  private liveSourceStream: MediaStream | null = null;
   private liveInputActive = false;
   private liveDeviceId = '';
   private customAudioBuffer: AudioBuffer | null = null;
   private riffCache: Partial<Record<RiffStyle, AudioBuffer>> = {};
+  private cabIrCache = new Map<string, AudioBuffer>();
+  private reverbIrCache = new Map<string, AudioBuffer>();
   private activeStyle: RiffStyle = 'crunch-chords';
   private isPlaying = false;
   private nodesToDispose: AudioNode[] = [];
@@ -653,11 +692,44 @@ export class OrionDspEngine {
     const ctx = this.ctx;
     const rawBase = ctx?.baseLatency;
     const rawOut = ctx?.outputLatency;
+    const baseLatencyMs =
+      typeof rawBase === 'number' && Number.isFinite(rawBase) && rawBase > 0 ? rawBase * 1000 : null;
+    const outputLatencyMs =
+      typeof rawOut === 'number' && Number.isFinite(rawOut) && rawOut > 0 ? rawOut * 1000 : null;
+
+    let captureLatencyMs: number | null = null;
+    const track = this.liveStream?.getAudioTracks()[0];
+    if (track && typeof track.getSettings === 'function') {
+      const settings = track.getSettings() as MediaTrackSettings & { latency?: number };
+      if (typeof settings.latency === 'number' && Number.isFinite(settings.latency) && settings.latency > 0) {
+        captureLatencyMs = settings.latency * 1000;
+      }
+    }
+
+    const compOn = Boolean(this.lastOrion?.compOn);
+    const useWorklet = this.compWorkletReady && this.compWorkletCtx === ctx;
+    const compressorMode: CompressorMode = !compOn
+      ? 'off'
+      : useWorklet
+      ? 'worklet-zero-latency'
+      : 'native-fallback';
+    const compressorLookaheadMs = compressorMode === 'native-fallback' ? COMP_LOOKAHEAD_MS : 0;
+    const oversampleMode: 'none' | '2x' = this.latencyHint === 'ultra-low' ? 'none' : '2x';
+    const hasTiming = baseLatencyMs != null || outputLatencyMs != null || captureLatencyMs != null;
+    const totalLatencyMs = hasTiming
+      ? (captureLatencyMs ?? 0) + (baseLatencyMs ?? 0) + (outputLatencyMs ?? 0) + compressorLookaheadMs
+      : null;
+
     return {
       sampleRate: ctx?.sampleRate ?? SAMPLE_RATE,
       latencyHint: this.latencyHint,
-      baseLatencyMs: typeof rawBase === 'number' && Number.isFinite(rawBase) && rawBase > 0 ? rawBase * 1000 : null,
-      outputLatencyMs: typeof rawOut === 'number' && Number.isFinite(rawOut) && rawOut > 0 ? rawOut * 1000 : null,
+      baseLatencyMs,
+      outputLatencyMs,
+      captureLatencyMs,
+      compressorLookaheadMs,
+      compressorMode,
+      oversampleMode,
+      totalLatencyMs,
       state: ctx ? ctx.state : 'uninitialized',
     };
   }
@@ -669,6 +741,7 @@ export class OrionDspEngine {
     const wasLive = this.liveInputActive;
     const prevDeviceId = this.liveDeviceId;
     this.teardownGraph();
+    this.releaseLiveSource();
     this.lastStructureKey = '';
     if (this.ctx) {
       try {
@@ -678,7 +751,11 @@ export class OrionDspEngine {
       }
       this.ctx = null;
     }
+    this.compWorkletReady = false;
+    this.compWorkletCtx = null;
     this.riffCache = {};
+    this.cabIrCache.clear();
+    this.reverbIrCache.clear();
     if (wasPlaying && this.lastPreset && this.lastOrion) {
       if (wasLive && prevDeviceId) {
         await this.startLiveInput(
@@ -714,6 +791,173 @@ export class OrionDspEngine {
       }));
   }
 
+  public async listAudioOutputs(): Promise<AudioOutputDevice[]> {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) {
+      return [];
+    }
+    const list = await navigator.mediaDevices.enumerateDevices();
+    return list
+      .filter((d) => d.kind === 'audiooutput')
+      .map((d) => ({
+        deviceId: d.deviceId,
+        label: d.label || '',
+      }));
+  }
+
+  public supportsSinkSelection(): boolean {
+    if (this.ctx && typeof (this.ctx as SinkAudioContext).setSinkId === 'function') {
+      return true;
+    }
+    return (
+      typeof AudioContext !== 'undefined' &&
+      typeof (AudioContext.prototype as unknown as SinkAudioContext).setSinkId === 'function'
+    );
+  }
+
+  public async setOutputSinkId(deviceId: string): Promise<boolean> {
+    this.sinkId = deviceId;
+    if (!this.ctx) return this.supportsSinkSelection();
+    const sinkCtx = this.ctx as SinkAudioContext;
+    if (typeof sinkCtx.setSinkId !== 'function') return false;
+    try {
+      await sinkCtx.setSinkId(deviceId);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public async measureRoundTripLatency(): Promise<RoundTripProbeResult> {
+    const ctx = this.ctx;
+    if (!ctx || !this.liveInputActive || !this.liveSourceNode) {
+      return {
+        ok: false,
+        latencyMs: null,
+        peakSample: null,
+        confidence: 0,
+        message: 'Ative a entrada ao vivo da Cuvave para medir a latência ida-e-volta.',
+      };
+    }
+
+    if (ctx.state === 'suspended') {
+      try {
+        await ctx.resume();
+      } catch {
+        return {
+          ok: false,
+          latencyMs: null,
+          peakSample: null,
+          confidence: 0,
+          message: 'Não foi possível ativar o AudioContext para medição.',
+        };
+      }
+    }
+
+    const sr = ctx.sampleRate;
+    const probe = generateProbeBurst(sr, 2.5, 2200, 0.35);
+    const captureLen = Math.round(sr * 0.38);
+    const recorded = new Float32Array(captureLen);
+    const liveSrc = this.liveSourceNode;
+
+    const proc = ctx.createScriptProcessor(256, 1, 1);
+    const silentGain = ctx.createGain();
+    silentGain.gain.value = 0;
+
+    const burstBuf = ctx.createBuffer(1, probe.length, sr);
+    burstBuf.getChannelData(0).set(probe);
+    const burstSrc = ctx.createBufferSource();
+    burstSrc.buffer = burstBuf;
+
+    let writePos = 0;
+    let firstChunkTime: number | null = null;
+    let burstStartTime = 0;
+    let settled = false;
+
+    return await new Promise<RoundTripProbeResult>((resolve) => {
+      let timeoutId = 0;
+
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timeoutId);
+        proc.onaudioprocess = null;
+        try {
+          liveSrc.disconnect(proc);
+        } catch {
+          // ignore
+        }
+        try {
+          proc.disconnect();
+        } catch {
+          // ignore
+        }
+        try {
+          silentGain.disconnect();
+        } catch {
+          // ignore
+        }
+        try {
+          burstSrc.stop();
+        } catch {
+          // ignore
+        }
+        try {
+          burstSrc.disconnect();
+        } catch {
+          // ignore
+        }
+
+        const slice = recorded.subarray(0, writePos);
+        const res = findRoundTripLatencyMs(slice, probe, sr, { minLagMs: 1, maxLagMs: 350 });
+        if (!res.ok || res.peakSample == null) {
+          resolve(res);
+          return;
+        }
+        const offsetSamples =
+          firstChunkTime != null ? Math.round((burstStartTime - firstChunkTime) * sr) : 0;
+        const correctedLag = Math.max(0, res.peakSample - Math.max(0, offsetSamples));
+        const correctedMs = Math.round((correctedLag / sr) * 10000) / 10;
+        resolve({
+          ...res,
+          peakSample: correctedLag,
+          latencyMs: correctedMs,
+          message: `Ida-e-volta real: ${correctedMs.toFixed(1)} ms (${correctedLag} amostras · SNR ${res.confidence.toFixed(1)}x)`,
+        });
+      };
+
+      proc.onaudioprocess = (ev: AudioProcessingEvent) => {
+        if (settled) return;
+        if (firstChunkTime === null) {
+          firstChunkTime = ev.playbackTime;
+          burstStartTime = ctx.currentTime;
+          try {
+            burstSrc.start(burstStartTime);
+          } catch {
+            finish();
+            return;
+          }
+        }
+        const ch = ev.inputBuffer.getChannelData(0);
+        const remaining = captureLen - writePos;
+        const copyLen = Math.min(remaining, ch.length);
+        if (copyLen > 0) {
+          recorded.set(ch.subarray(0, copyLen), writePos);
+          writePos += copyLen;
+        }
+        if (writePos >= captureLen) {
+          finish();
+        }
+      };
+
+      liveSrc.connect(proc);
+      proc.connect(silentGain);
+      silentGain.connect(ctx.destination);
+      burstSrc.connect(ctx.destination);
+
+      timeoutId = window.setTimeout(finish, 850);
+    });
+  }
+
   // Solicita permissao apenas para ler os nomes dos dispositivos USB, encerrando o stream imediatamente sem tocar audio
   public async probeAudioPermission(): Promise<void> {
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
@@ -723,9 +967,20 @@ export class OrionDspEngine {
     probeStream.getTracks().forEach((t) => t.stop());
   }
 
+  private releaseLiveSource() {
+    if (this.liveSourceNode) {
+      try {
+        this.liveSourceNode.disconnect();
+      } catch {
+        // ignore disconnect errors
+      }
+      this.liveSourceNode = null;
+    }
+    this.liveSourceStream = null;
+  }
+
   private stopLiveStream() {
-    this.liveSourceNode?.disconnect();
-    this.liveSourceNode = null;
+    this.releaseLiveSource();
     if (this.liveStream) {
       this.liveStream.getTracks().forEach((t) => t.stop());
       this.liveStream = null;
@@ -766,9 +1021,45 @@ export class OrionDspEngine {
     }
   }
 
+  private async loadCompWorklet(ctx: AudioContext): Promise<void> {
+    if (this.compWorkletCtx === ctx && this.compWorkletReady) return;
+    const ok = await ensureZeroLatencyCompWorklet(ctx);
+    if (this.ctx === ctx) {
+      const changed = this.compWorkletReady !== ok || this.compWorkletCtx !== ctx;
+      this.compWorkletCtx = ctx;
+      this.compWorkletReady = ok;
+      if (ok && changed && this.isPlaying && this.lastOrion?.compOn && this.lastPreset) {
+        const offset = this.currentOffset(ctx);
+        this.buildAndPlay(
+          ctx,
+          this.lastPreset,
+          this.lastOrion,
+          this.lastMaster,
+          this.lastSaidaMono,
+          this.lastIrs,
+          offset
+        );
+      }
+    }
+  }
+
   private ensureContext(): AudioContext {
     if (!this.ctx) {
-      this.ctx = new AudioContext({ sampleRate: SAMPLE_RATE, latencyHint: this.latencyHint });
+      this.ctx = new AudioContext({
+        sampleRate: SAMPLE_RATE,
+        latencyHint: resolveCtxLatencyHint(this.latencyHint),
+      });
+      this.compWorkletReady = false;
+      this.compWorkletCtx = null;
+      if (this.sinkId) {
+        const sinkCtx = this.ctx as SinkAudioContext;
+        if (typeof sinkCtx.setSinkId === 'function') {
+          void sinkCtx.setSinkId(this.sinkId).catch(() => {
+            // ignore unavailable persisted sink
+          });
+        }
+      }
+      void this.loadCompWorklet(this.ctx);
     }
     return this.ctx;
   }
@@ -837,8 +1128,13 @@ export class OrionDspEngine {
     }
     this.sourceNode?.disconnect();
     this.sourceNode = null;
-    this.liveSourceNode?.disconnect();
-    this.liveSourceNode = null;
+    if (this.liveSourceNode) {
+      try {
+        this.liveSourceNode.disconnect();
+      } catch {
+        // ignore disconnect errors
+      }
+    }
     for (const osc of this.oscillators) {
       try {
         osc.stop();
@@ -874,12 +1170,15 @@ export class OrionDspEngine {
     this.lastIrs = irSlots;
 
     const ctx = this.ensureContext();
-    if (ctx.state === 'suspended') {
-      await ctx.resume();
-    }
+    await this.loadCompWorklet(ctx);
     this.playbackStartOffset = 0;
     this.buildAndPlay(ctx, preset, orion, masterGlobal, saidaMono, irSlots, 0);
     this.isPlaying = true;
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {
+        // will resume on next user gesture via resumeIfNeeded()
+      });
+    }
   }
 
   public async startLiveInput(
@@ -898,10 +1197,13 @@ export class OrionDspEngine {
       throw new Error('Cuvave / Cube Baby não selecionada. Conexão bloqueada para outras entradas.');
     }
     this.stopLiveStream();
-    const audioConstraints: MediaTrackConstraints = {
+    const audioConstraints: MediaTrackConstraints & { latency?: number | ConstrainDouble } = {
       echoCancellation: false,
       noiseSuppression: false,
       autoGainControl: false,
+      latency: { ideal: 0 },
+      sampleRate: { ideal: SAMPLE_RATE },
+      channelCount: { ideal: 1 },
       deviceId: { exact: deviceId },
     };
     const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
@@ -925,12 +1227,15 @@ export class OrionDspEngine {
     this.lastIrs = irSlots;
 
     const ctx = this.ensureContext();
-    if (ctx.state === 'suspended') {
-      await ctx.resume();
-    }
+    await this.loadCompWorklet(ctx);
     this.playbackStartOffset = 0;
     this.buildAndPlay(ctx, preset, orion, masterGlobal, saidaMono, irSlots, 0);
     this.isPlaying = true;
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {
+        // will resume on next user gesture via resumeIfNeeded()
+      });
+    }
   }
 
   public stop() {
@@ -1058,9 +1363,12 @@ export class OrionDspEngine {
     let safeOffset = 0;
 
     if (this.liveInputActive && this.liveStream) {
-      const liveSrc = ctx.createMediaStreamSource(this.liveStream);
-      this.liveSourceNode = liveSrc;
-      inputNode = liveSrc;
+      if (!this.liveSourceNode || this.liveSourceStream !== this.liveStream) {
+        this.releaseLiveSource();
+        this.liveSourceNode = ctx.createMediaStreamSource(this.liveStream);
+        this.liveSourceStream = this.liveStream;
+      }
+      inputNode = this.liveSourceNode;
     } else {
       const src = ctx.createBufferSource();
       const srcBuf = this.getSourceBuffer(ctx);
@@ -1099,7 +1407,7 @@ export class OrionDspEngine {
     inputNode.connect(pickupStage);
     pickupStage.connect(adcLimiter);
     adcLimiter.connect(inAnalyser);
-    inAnalyser.connect(trimStage);
+    adcLimiter.connect(trimStage);
 
     // Mantemos sinais L e R como dois canais para respeitar o colapso mono real antes de AMP/IR
     let curL: AudioNode = trimStage;
@@ -1131,21 +1439,60 @@ export class OrionDspEngine {
     }
 
     if (orion.compOn) {
-      const comp = reg(ctx.createDynamicsCompressor());
-      comp.attack.value = 0.008;
-      comp.release.value = 0.14;
-      const compLevel = reg(ctx.createGain());
-      const applyComp = (_p: Cb2Preset, o: OrionExtension, _m: number, imm: boolean) => {
-        setParam(comp.threshold, -10 - (o.compAmount / 100) * 32, imm);
-        setParam(comp.ratio, 2 + (o.compAmount / 100) * 8, imm);
-        setParam(compLevel.gain, Math.pow(10, o.compLevelDb / 20), imm);
-      };
-      applyComp(preset, orion, masterGlobal, true);
-      this.liveUpdaters.push(applyComp);
-      curL.connect(comp);
-      comp.connect(compLevel);
-      curL = compLevel;
-      curR = compLevel;
+      let compNode: AudioNode | null = null;
+      if (this.compWorkletReady && this.compWorkletCtx === ctx && typeof AudioWorkletNode !== 'undefined') {
+        try {
+          const workletComp = reg(
+            new AudioWorkletNode(ctx, ZERO_LATENCY_COMP_PROCESSOR_NAME, {
+              numberOfInputs: 1,
+              numberOfOutputs: 1,
+              outputChannelCount: [1],
+            })
+          );
+          const threshParam = workletComp.parameters.get('threshold');
+          const ratioParam = workletComp.parameters.get('ratio');
+          const kneeParam = workletComp.parameters.get('knee');
+          const atkParam = workletComp.parameters.get('attack');
+          const relParam = workletComp.parameters.get('release');
+          const makeupParam = workletComp.parameters.get('makeup');
+          const applyWorkletComp = (_p: Cb2Preset, o: OrionExtension, _m: number, imm: boolean) => {
+            if (threshParam) setParam(threshParam, -10 - (o.compAmount / 100) * 32, imm);
+            if (ratioParam) setParam(ratioParam, 2 + (o.compAmount / 100) * 8, imm);
+            if (kneeParam) setParam(kneeParam, 6, imm);
+            if (atkParam) setParam(atkParam, 0.008, imm);
+            if (relParam) setParam(relParam, 0.14, imm);
+            if (makeupParam) setParam(makeupParam, Math.pow(10, o.compLevelDb / 20), imm);
+          };
+          applyWorkletComp(preset, orion, masterGlobal, true);
+          this.liveUpdaters.push(applyWorkletComp);
+          curL.connect(workletComp);
+          compNode = workletComp;
+        } catch {
+          this.compWorkletReady = false;
+          compNode = null;
+        }
+      }
+
+      if (compNode) {
+        curL = compNode;
+        curR = compNode;
+      } else {
+        const comp = reg(ctx.createDynamicsCompressor());
+        comp.attack.value = 0.008;
+        comp.release.value = 0.14;
+        const compLevel = reg(ctx.createGain());
+        const applyComp = (_p: Cb2Preset, o: OrionExtension, _m: number, imm: boolean) => {
+          setParam(comp.threshold, -10 - (o.compAmount / 100) * 32, imm);
+          setParam(comp.ratio, 2 + (o.compAmount / 100) * 8, imm);
+          setParam(compLevel.gain, Math.pow(10, o.compLevelDb / 20), imm);
+        };
+        applyComp(preset, orion, masterGlobal, true);
+        this.liveUpdaters.push(applyComp);
+        curL.connect(comp);
+        comp.connect(compLevel);
+        curL = compLevel;
+        curR = compLevel;
+      }
     }
 
     if (orion.boostOn) {
@@ -1229,7 +1576,7 @@ export class OrionDspEngine {
       const drivePreGain = reg(ctx.createGain());
       const shaper1 = reg(ctx.createWaveShaper());
       shaper1.curve = makeStompDriveCurve(model);
-      shaper1.oversample = '2x';
+      shaper1.oversample = this.latencyHint === 'ultra-low' ? 'none' : '2x';
 
       const toneLp = reg(ctx.createBiquadFilter());
       toneLp.type = 'lowpass';
@@ -1287,7 +1634,7 @@ export class OrionDspEngine {
         interHp.frequency.value = 110;
         const shaper2 = reg(ctx.createWaveShaper());
         shaper2.curve = makeStompDriveCurve('ds1');
-        shaper2.oversample = '2x';
+        shaper2.oversample = this.latencyHint === 'ultra-low' ? 'none' : '2x';
         shaper1.connect(interHp);
         interHp.connect(shaper2);
         shaper2.connect(toneLp);
@@ -1333,7 +1680,7 @@ export class OrionDspEngine {
 
         const shaper = reg(ctx.createWaveShaper());
         shaper.curve = makeDriveCurve(voice.curveK, voice.asym);
-        shaper.oversample = '2x';
+        shaper.oversample = this.latencyHint === 'ultra-low' ? 'none' : '2x';
 
         const postPres = reg(ctx.createBiquadFilter());
         postPres.type = 'peaking';
@@ -1405,8 +1752,18 @@ export class OrionDspEngine {
         collapseToMono();
         const found = irSlots.find((s) => s.slot === preset.cabSlot);
         if (found) {
-          const irBuf = ctx.createBuffer(1, 512, SAMPLE_RATE);
-          irBuf.getChannelData(0).set(found.taps);
+          const irHash = `${found.taps[0]?.toFixed(4) ?? 0},${found.taps[8]?.toFixed(4) ?? 0},${found.taps[32]?.toFixed(4) ?? 0},${found.taps[128]?.toFixed(4) ?? 0}`;
+          const cacheKey = `${found.slot}:${found.isCustomWav ? 1 : 0}:${found.minPhase ? 1 : 0}:${found.fileName}:${irHash}`;
+          let irBuf = this.cabIrCache.get(cacheKey);
+          if (!irBuf) {
+            irBuf = ctx.createBuffer(1, 512, SAMPLE_RATE);
+            irBuf.getChannelData(0).set(found.taps);
+            if (this.cabIrCache.size >= 16) {
+              const firstKey = this.cabIrCache.keys().next().value;
+              if (firstKey !== undefined) this.cabIrCache.delete(firstKey);
+            }
+            this.cabIrCache.set(cacheKey, irBuf);
+          }
           const conv = reg(ctx.createConvolver());
           conv.normalize = false;
           conv.buffer = irBuf;
@@ -1652,7 +2009,17 @@ export class OrionDspEngine {
         // REVERB (Room, Hall, Plate, Spring, Cloud — Estereo Largo)
         const revStereo = !!(preset.revFlags & 1);
         const conv = reg(ctx.createConvolver());
-        conv.buffer = buildReverbIr(ctx, preset.revTipo, preset.revDecay, revStereo);
+        const revKey = `${preset.revTipo}:${preset.revDecay}:${revStereo ? 1 : 0}`;
+        let revBuf = this.reverbIrCache.get(revKey);
+        if (!revBuf) {
+          revBuf = buildReverbIr(ctx, preset.revTipo, preset.revDecay, revStereo);
+          if (this.reverbIrCache.size >= 12) {
+            const firstKey = this.reverbIrCache.keys().next().value;
+            if (firstKey !== undefined) this.reverbIrCache.delete(firstKey);
+          }
+          this.reverbIrCache.set(revKey, revBuf);
+        }
+        conv.buffer = revBuf;
 
         const toneFlt = reg(ctx.createBiquadFilter());
         toneFlt.type = preset.revTipo === 3 ? 'peaking' : 'lowpass';
@@ -1727,13 +2094,13 @@ export class OrionDspEngine {
       curR.connect(monoSum);
       monoSum.connect(anL);
       monoSum.connect(anR);
-      anL.connect(merger, 0, 0);
-      anR.connect(merger, 0, 1);
+      monoSum.connect(merger, 0, 0);
+      monoSum.connect(merger, 0, 1);
     } else {
       curL.connect(anL);
       curR.connect(anR);
-      anL.connect(merger, 0, 0);
-      anR.connect(merger, 0, 1);
+      curL.connect(merger, 0, 0);
+      curR.connect(merger, 0, 1);
     }
 
     merger.connect(finalGain);

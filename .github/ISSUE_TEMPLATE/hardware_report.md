@@ -9,7 +9,7 @@ assignees: ''
 > Thank you for helping validate **ORION Cube Studio Alpha** across real hardware units!
 
 ## Hardware & Environment
-- **App Version:** `v0.1.0-alpha.1`
+- **App Version:** `v0.2.0-alpha`
 - **Pedal Brand & Model:** (e.g., Cuvave Cube Baby Guitar / M-Vave Cube Baby Bass / Acoustic)
 - **OS:** (e.g., Linux / Windows / macOS)
 - **Browser:** (e.g., Chrome / Edge)
