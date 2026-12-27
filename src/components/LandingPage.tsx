@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { Suspense, lazy, useMemo, useState } from 'react';
 import {
   ArrowRight,
   ArrowUpRight,
@@ -23,13 +23,30 @@ import {
   cb2DefaultPreset,
   clampInt,
 } from '../core/protocol';
+import {
+  TRANSLATIONS,
+  loadSavedLocale,
+  saveLocale,
+  type Locale,
+} from '../core/i18n';
 import heroPedalImg from '../assets/images/cuvave-cube-baby-real.jpg';
 import type { Cb2Preset, CustomIrSlot, OrionExtension } from '../types/cubebaby';
-import { AnalysisView } from './AnalysisView';
-import { MemoryMapView } from './MemoryMapView';
-import { MidiSysExView, type FlashBackupState, type MidiLogEntry } from './MidiSysExView';
+import { LanguageSwitcher } from './LanguageSwitcher';
+import type { FlashBackupState, MidiLogEntry } from './MidiSysExView';
 import { PedalArt } from './PedalArt';
-import { StudioLinearView } from './StudioLinearView';
+
+const AnalysisView = lazy(() =>
+  import('./AnalysisView').then((m) => ({ default: m.AnalysisView }))
+);
+const MemoryMapView = lazy(() =>
+  import('./MemoryMapView').then((m) => ({ default: m.MemoryMapView }))
+);
+const MidiSysExView = lazy(() =>
+  import('./MidiSysExView').then((m) => ({ default: m.MidiSysExView }))
+);
+const StudioLinearView = lazy(() =>
+  import('./StudioLinearView').then((m) => ({ default: m.StudioLinearView }))
+);
 
 type ShowcaseScreenId = 'studio' | 'midi' | 'analysis' | 'memory' | 'stage';
 
@@ -176,9 +193,9 @@ const SCREEN_TABS: {
   {
     id: 'studio',
     label: 'Studio Linear',
-    shortTitle: 'Cadeia 48 kHz, LIVE mem 5 e Gravar A/B/C',
+    shortTitle: 'Cadeia 48 kHz, edição ao vivo e Gravar A/B/C',
     summary:
-      'Tela principal real do app: selecione blocos (Amp, Cab/IR, Mod, Delay, Reverb), gire os knobs, alterne entre modo LIVE com Sync Ao Vivo e modo PRESET com gravação A/B/C.',
+      'Tela principal real do app: selecione blocos (Amp, Cab/IR, Mod, Delay, Reverb), gire os knobs nos presets A/B/C com envio ao vivo automático via mem 5 e gravação segura com conferência.',
   },
   {
     id: 'midi',
@@ -224,10 +241,10 @@ const VERIFICATION_ROWS = [
     detail: 'Sincroniza os 3 bancos do pedal assim que a Cuvave é detectada.',
   },
   {
-    item: 'Edição ao vivo (modo LIVE) e gravação permanente A / B / C',
+    item: 'Edição ao vivo nos presets e gravação permanente A / B / C',
     scope: 'mem 5 + readback 48B',
     status: 'Testado em Alpha',
-    detail: 'Inclui barra de confirmação, snapshot pré-gravação e leitura de conferência.',
+    detail: 'Knobs sincronizam ao vivo via mem 5; gravação inclui confirmação, snapshot e leitura de conferência.',
   },
   {
     item: 'Controle do USB Loopback de monitoramento',
@@ -258,10 +275,18 @@ const VERIFICATION_ROWS = [
 export const LandingPage: React.FC = () => {
   const [heroImgFailed, setHeroImgFailed] = useState(false);
   const [activeScreen, setActiveScreen] = useState<ShowcaseScreenId>('studio');
+  const [locale, setLocale] = useState<Locale>(() => loadSavedLocale());
+  const t = TRANSLATIONS[locale];
+  const handleChangeLocale = (next: Locale) => {
+    setLocale(next);
+    saveLocale(next);
+    if (typeof document !== 'undefined') {
+      document.documentElement.lang = next;
+    }
+  };
   const [copiedCmd, setCopiedCmd] = useState(false);
 
   // Interactive local-only demo state for the real embedded screens (never touches hardware)
-  const [previewMode, setPreviewMode] = useState<'preset' | 'pedal'>('pedal');
   const [previewSlot, setPreviewSlot] = useState<0 | 1 | 2>(1);
   const [previewPresets, setPreviewPresets] = useState<[Cb2Preset, Cb2Preset, Cb2Preset]>(() =>
     createPreviewPresets()
@@ -271,7 +296,6 @@ export const LandingPage: React.FC = () => {
   const [previewMono, setPreviewMono] = useState(false);
   const [previewIrSlots, setPreviewIrSlots] = useState<CustomIrSlot[]>(() => buildFactoryIrSlots());
   const [previewLock, setPreviewLock] = useState(false);
-  const [previewLiveSync, setPreviewLiveSync] = useState(true);
   const [previewLoopback, setPreviewLoopback] = useState<boolean>(true);
   const [previewBankMsg, setPreviewBankMsg] = useState(
     'Prévia visual interativa — clique em "Testar Online (Alpha)" para conectar sua Cuvave no app oficial.'
@@ -328,37 +352,40 @@ export const LandingPage: React.FC = () => {
               href="#telas"
               className="hover:text-[#ECFDF5] hover:underline underline-offset-4 decoration-emerald-500/70 transition-colors whitespace-nowrap shrink-0"
             >
-              Telas Reais
+              {t.lpNavScreens}
             </a>
             <a
               href="#recursos"
               className="hover:text-[#ECFDF5] hover:underline underline-offset-4 decoration-emerald-500/70 transition-colors whitespace-nowrap shrink-0"
             >
-              Recursos
+              {t.lpNavFeatures}
             </a>
             <a
               href="#seguranca"
               className="hover:text-[#ECFDF5] hover:underline underline-offset-4 decoration-emerald-500/70 transition-colors whitespace-nowrap shrink-0"
             >
-              Validação Alpha
+              {t.lpNavSafety}
             </a>
             <a
               href="#como-testar"
               className="hover:text-[#ECFDF5] hover:underline underline-offset-4 decoration-emerald-500/70 transition-colors whitespace-nowrap shrink-0"
             >
-              Como Testar
+              {t.lpNavTest}
             </a>
           </nav>
 
-          <a
-            href={LIVE_APP_URL}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="h-9 px-4 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-[#05120D] text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
-          >
-            Testar Online
-            <ArrowUpRight className="w-3.5 h-3.5" />
-          </a>
+          <div className="flex items-center gap-2 shrink-0">
+            <LanguageSwitcher locale={locale} onChange={handleChangeLocale} />
+            <a
+              href={LIVE_APP_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="h-9 px-4 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-[#05120D] text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+            >
+              {t.lpTryOnline}
+              <ArrowUpRight className="w-3.5 h-3.5" />
+            </a>
+          </div>
         </div>
       </header>
 
@@ -372,7 +399,7 @@ export const LandingPage: React.FC = () => {
                 <span aria-hidden="true">·</span>
                 <span>Cuvave / M-Vave Cube Baby (0x4F06)</span>
                 <span aria-hidden="true">·</span>
-                <span>Licença MIT</span>
+                <span>{t.lpLicense}</span>
               </div>
 
               <h1
@@ -382,14 +409,11 @@ export const LandingPage: React.FC = () => {
                   textWrap: 'balance',
                 }}
               >
-                Editor Web MIDI e estúdio DSP 48 kHz para a sua Cube Baby.
+                {t.lpHeroTitle}
               </h1>
 
               <p className="text-base text-[#A2B5AD] leading-relaxed max-w-[60ch] mb-8">
-                Edite presets ao vivo via <span className="font-mono-tab text-[#DCEEE7]">mem 5</span>,
-                grave nos bancos <span className="font-mono-tab text-[#DCEEE7]">A / B / C</span> com
-                leitura de conferência automática, controle o USB Loopback e monitore sua guitarra em
-                48 kHz com IRs de fase mínima direto no navegador — sem instalar drivers.
+                {t.lpHeroSubtitle}
               </p>
 
               <div className="flex flex-wrap items-center gap-3">
@@ -399,7 +423,7 @@ export const LandingPage: React.FC = () => {
                   rel="noopener noreferrer"
                   className="h-11 px-6 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-[#05120D] text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors"
                 >
-                  Testar Online (Alpha)
+                  {t.lpTryOnlineAlpha}
                   <ExternalLink className="w-4 h-4" />
                 </a>
                 <a
@@ -408,14 +432,13 @@ export const LandingPage: React.FC = () => {
                   rel="noopener noreferrer"
                   className="h-11 px-5 rounded-lg border border-[#243830] bg-[#0D1512] hover:border-emerald-500/60 hover:text-white text-[#D2E4DC] text-sm font-medium inline-flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors"
                 >
-                  Baixar / Contribuir no GitHub
+                  {t.lpGithubCta}
                   <ArrowUpRight className="w-4 h-4" />
                 </a>
               </div>
 
               <p className="mt-5 text-xs text-[#7D948B] max-w-[58ch]">
-                Software em fase Alpha experimental. Recomendamos exportar um backup somente-leitura
-                da Flash/Dados antes de gravar novos presets no pedal físico.
+                {t.lpAlphaDisclaimer}
               </p>
             </div>
 
@@ -566,13 +589,16 @@ export const LandingPage: React.FC = () => {
               </div>
 
               <div className="p-4 sm:p-5 max-h-[760px] overflow-y-auto bg-[#0B0E14]">
+                <Suspense
+                  fallback={
+                    <div className="py-12 text-center text-xs text-[#8E9BAE]">
+                      {t.lpLoadingPreview}
+                    </div>
+                  }
+                >
                 {activeScreen === 'studio' && (
                   <StudioLinearView
-                    mode={previewMode}
-                    onModeChange={(m) => {
-                      setPreviewMode(m);
-                      setPreviewLiveSync(m === 'pedal');
-                    }}
+                    locale={locale}
                     slot={previewSlot}
                     onSlotChange={setPreviewSlot}
                     presets={previewPresets}
@@ -622,11 +648,6 @@ export const LandingPage: React.FC = () => {
                     midiConnected={true}
                     readOnlyLock={previewLock}
                     onToggleReadOnlyLock={() => setPreviewLock((v) => !v)}
-                    pedalLiveSync={previewLiveSync}
-                    onTogglePedalLiveSync={() => setPreviewLiveSync((v) => !v)}
-                    onSendMem5LiveNow={() =>
-                      setPreviewBankMsg('Simulação: pacote mem 5 ao vivo preparado para envio ao pedal.')
-                    }
                     onSaveMem5Bank={() =>
                       setPreviewBankMsg(
                         'Simulação de gravação A/B/C concluída. Conecte a Cuvave no Studio para gravar no hardware.'
@@ -662,7 +683,6 @@ export const LandingPage: React.FC = () => {
                     presets={previewPresets}
                     orion={previewOrion}
                     slot={previewSlot}
-                    mode={previewMode}
                     masterGlobal={previewMaster}
                     saidaMono={previewMono}
                     logs={PREVIEW_MIDI_LOGS}
@@ -694,12 +714,9 @@ export const LandingPage: React.FC = () => {
                     }}
                     usbLoopback={previewLoopback}
                     usbLoopbackBusy={false}
-                    pedalLiveSync={previewLiveSync}
-                    onTogglePedalLiveSync={() => setPreviewLiveSync((v) => !v)}
                     onReadDeviceInfo={() => {}}
                     onReadUsbLoopback={() => {}}
                     onToggleUsbLoopback={() => setPreviewLoopback((v) => !v)}
-                    onSendMem5LiveNow={() => {}}
                     onSaveMem5Bank={() => {}}
                     onReadPedalBankMem5={() => {}}
                     pedalBankBusy={false}
@@ -724,6 +741,7 @@ export const LandingPage: React.FC = () => {
                     }}
                   />
                 )}
+                </Suspense>
 
                 {activeScreen === 'stage' && (
                   <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -913,12 +931,12 @@ export const LandingPage: React.FC = () => {
                     01. Edição ao vivo &amp; Banco A / B / C
                   </div>
                   <h3 className="font-display text-xl sm:text-2xl font-bold text-[#F3FAF7]">
-                    Sincronização em tempo real no modo LIVE e gravação segura com readback
+                    Sincronização em tempo real nos presets e gravação segura com readback
                   </h3>
                   <p className="text-sm text-[#9BB0A7] leading-relaxed mt-3 max-w-[60ch]">
                     Ao conectar a Cuvave, o aplicativo lê automaticamente os 3 presets (A, B e C) em{' '}
-                    <span className="font-mono-tab text-[#DCEEE7]">mem 5</span>. No modo LIVE, cada
-                    ajuste de knob pode ser refletido ao vivo no pedal; no modo PRESET, o botão{' '}
+                    <span className="font-mono-tab text-[#DCEEE7]">mem 5</span>. Com o pedal
+                    destravado, cada ajuste de knob é refletido ao vivo no hardware; o botão{' '}
                     <strong className="text-[#ECFDF5] font-semibold">Gravar A/B/C</strong> faz
                     snapshot prévio, grava o banco e confere os 48 bytes de volta.
                   </p>
@@ -1204,7 +1222,7 @@ export const LandingPage: React.FC = () => {
                     rel="noopener noreferrer"
                     className="flex-1 h-11 px-5 rounded-lg border border-[#243830] bg-[#0A110F] hover:border-emerald-500/60 hover:text-white text-[#ECFDF5] text-sm font-semibold inline-flex items-center justify-center gap-2 whitespace-nowrap transition-colors"
                   >
-                    Acessar GitHub
+                    {t.lpGithubAccess}
                     <ArrowUpRight className="w-4 h-4" />
                   </a>
                   <a
@@ -1213,7 +1231,7 @@ export const LandingPage: React.FC = () => {
                     rel="noopener noreferrer"
                     className="h-11 px-5 rounded-lg border border-[#243830] hover:border-emerald-500/50 text-[#A2B5AD] hover:text-white text-sm font-medium inline-flex items-center justify-center gap-2 whitespace-nowrap transition-colors"
                   >
-                    Issues &amp; Relatos
+                    {t.lpIssuesLink}
                     <ArrowRight className="w-4 h-4" />
                   </a>
                 </div>
@@ -1229,16 +1247,15 @@ export const LandingPage: React.FC = () => {
           <div>
             <div className="font-display font-bold text-sm text-[#ECFDF5]">ORION Cube Studio</div>
             <p className="mt-1 max-w-[60ch]">
-              {APP_VERSION} · Software experimental Alpha sob licença MIT. Projeto comunitário
-              independente, sem vínculo oficial com M-Vave, Cuvave ou SINCO.
+              {APP_VERSION} · {t.lpFooterDesc}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-5">
             <a href="#telas" className="hover:text-[#ECFDF5] transition-colors whitespace-nowrap">
-              Telas Reais
+              {t.lpNavScreens}
             </a>
             <a href="#recursos" className="hover:text-[#ECFDF5] transition-colors whitespace-nowrap">
-              Recursos
+              {t.lpNavFeatures}
             </a>
             <a
               href={LIVE_APP_URL}
@@ -1246,7 +1263,7 @@ export const LandingPage: React.FC = () => {
               rel="noopener noreferrer"
               className="text-emerald-400 hover:text-emerald-300 transition-colors whitespace-nowrap"
             >
-              Testar Online
+              {t.lpTryOnline}
             </a>
             <a
               href={GITHUB_REPO_URL}

@@ -589,8 +589,19 @@ type LiveUpdater = (
   immediate: boolean
 ) => void;
 
+export type AudioLatencyHint = 'interactive' | 'balanced' | 'playback';
+
+export interface AudioDiagnostics {
+  sampleRate: number;
+  latencyHint: AudioLatencyHint;
+  baseLatencyMs: number | null;
+  outputLatencyMs: number | null;
+  state: AudioContextState | 'uninitialized';
+}
+
 export class OrionDspEngine {
   private ctx: AudioContext | null = null;
+  private latencyHint: AudioLatencyHint = 'interactive';
   private sourceNode: AudioBufferSourceNode | null = null;
   private liveStream: MediaStream | null = null;
   private liveSourceNode: MediaStreamAudioSourceNode | null = null;
@@ -632,6 +643,62 @@ export class OrionDspEngine {
 
   public getStyle(): RiffStyle {
     return this.activeStyle;
+  }
+
+  public getLatencyHint(): AudioLatencyHint {
+    return this.latencyHint;
+  }
+
+  public getAudioDiagnostics(): AudioDiagnostics {
+    const ctx = this.ctx;
+    const rawBase = ctx?.baseLatency;
+    const rawOut = ctx?.outputLatency;
+    return {
+      sampleRate: ctx?.sampleRate ?? SAMPLE_RATE,
+      latencyHint: this.latencyHint,
+      baseLatencyMs: typeof rawBase === 'number' && Number.isFinite(rawBase) && rawBase > 0 ? rawBase * 1000 : null,
+      outputLatencyMs: typeof rawOut === 'number' && Number.isFinite(rawOut) && rawOut > 0 ? rawOut * 1000 : null,
+      state: ctx ? ctx.state : 'uninitialized',
+    };
+  }
+
+  public async setLatencyHint(hint: AudioLatencyHint): Promise<void> {
+    if (this.latencyHint === hint && this.ctx) return;
+    this.latencyHint = hint;
+    const wasPlaying = this.isPlaying;
+    const wasLive = this.liveInputActive;
+    const prevDeviceId = this.liveDeviceId;
+    this.teardownGraph();
+    this.lastStructureKey = '';
+    if (this.ctx) {
+      try {
+        await this.ctx.close();
+      } catch {
+        // ignore close errors
+      }
+      this.ctx = null;
+    }
+    this.riffCache = {};
+    if (wasPlaying && this.lastPreset && this.lastOrion) {
+      if (wasLive && prevDeviceId) {
+        await this.startLiveInput(
+          this.lastPreset,
+          this.lastOrion,
+          this.lastMaster,
+          this.lastSaidaMono,
+          this.lastIrs,
+          prevDeviceId
+        );
+      } else if (!wasLive) {
+        await this.start(
+          this.lastPreset,
+          this.lastOrion,
+          this.lastMaster,
+          this.lastSaidaMono,
+          this.lastIrs
+        );
+      }
+    }
   }
 
   public async listAudioInputs(): Promise<{ deviceId: string; label: string }[]> {
@@ -701,7 +768,7 @@ export class OrionDspEngine {
 
   private ensureContext(): AudioContext {
     if (!this.ctx) {
-      this.ctx = new AudioContext({ sampleRate: SAMPLE_RATE, latencyHint: 'interactive' });
+      this.ctx = new AudioContext({ sampleRate: SAMPLE_RATE, latencyHint: this.latencyHint });
     }
     return this.ctx;
   }

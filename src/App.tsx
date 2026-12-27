@@ -1,17 +1,51 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Power, Radio } from 'lucide-react';
 import {
   buildFactoryIrSlots,
   dspEngine,
+  type AudioDiagnostics,
+  type AudioLatencyHint,
   type EngineMeters,
 } from './audio/dspEngine';
-import { AnalysisView } from './components/AnalysisView';
-import { FootswitchModal } from './components/FootswitchModal';
-import { MemoryMapView } from './components/MemoryMapView';
-import { MidiSysExView, type FlashBackupState, type MidiLogEntry } from './components/MidiSysExView';
-import { StageModal } from './components/StageModal';
+import {
+  deleteCustomIrSlot,
+  loadCustomIrSlots,
+  saveCustomIrSlot,
+} from './audio/irStorage';
+import { LanguageSwitcher } from './components/LanguageSwitcher';
+import { OnboardingBanner } from './components/OnboardingBanner';
+import type { FlashBackupState, MidiLogEntry } from './components/MidiSysExView';
 import { StudioLinearView } from './components/StudioLinearView';
-import { TunerModal } from './components/TunerModal';
+import {
+  TRANSLATIONS,
+  loadSavedLocale,
+  saveLocale,
+  type Locale,
+} from './core/i18n';
+
+const AnalysisView = lazy(() =>
+  import('./components/AnalysisView').then((m) => ({ default: m.AnalysisView }))
+);
+const MemoryMapView = lazy(() =>
+  import('./components/MemoryMapView').then((m) => ({ default: m.MemoryMapView }))
+);
+const MidiSysExView = lazy(() =>
+  import('./components/MidiSysExView').then((m) => ({ default: m.MidiSysExView }))
+);
+const StageModal = lazy(() =>
+  import('./components/StageModal').then((m) => ({ default: m.StageModal }))
+);
+const TunerModal = lazy(() =>
+  import('./components/TunerModal').then((m) => ({ default: m.TunerModal }))
+);
+const FootswitchModal = lazy(() =>
+  import('./components/FootswitchModal').then((m) => ({ default: m.FootswitchModal }))
+);
+import {
+  checkWriteAllowedForDevice,
+  formatChipIdHex,
+  getHardwareProfile,
+} from './core/hardwareRegistry';
 import {
   AMP_MODELS,
   CB2_CTRL,
@@ -35,6 +69,8 @@ import {
   decodeMasterCtrl,
   defaultOrionExtension,
   deviceInfoReadRequest,
+  diffFactory16Banks,
+  duplicatePresetSlot,
   encodeFactory16Bank,
   encodeFactory16Preset,
   extractMidiBaseName,
@@ -45,13 +81,15 @@ import {
   isCuvaveAudioInput,
   isCuvaveIdentityResponse,
   isCuvaveMidiPortName,
-  mem5LiveWriteByteRequest,
   mem5LiveWritePresetRequest,
   mem5SaveBankRequest,
+  mergeSlotIntoBank48,
   parseBankImportJson,
   parseSysEx,
   presetBankReadMem5Request,
   readRequest,
+  swapPresetSlots,
+  toggleCb2CoreBlock,
   usbLoopbackReadRequest,
   usbLoopbackWriteRequest,
 } from './core/protocol';
@@ -60,6 +98,7 @@ import type {
   Cb2Header,
   Cb2Meter,
   Cb2Preset,
+  CoreBlockId,
   CustomIrSlot,
   DeviceInfo20,
   FootswitchAction,
@@ -69,10 +108,8 @@ import type {
 const STORAGE_KEY = 'orion-cube-studio-v1';
 
 interface SavedStudioState {
-  mode: 'preset' | 'pedal';
   slot: 0 | 1 | 2;
   presets: [Cb2Preset, Cb2Preset, Cb2Preset];
-  livePreset: Cb2Preset;
   orion: OrionExtension;
   masterGlobal: number;
   saidaMono: boolean;
@@ -80,10 +117,8 @@ interface SavedStudioState {
 
 function createInitialState(): SavedStudioState {
   const defaults: SavedStudioState = {
-    mode: 'preset',
     slot: 0,
     presets: [cb2DefaultPreset(0), cb2DefaultPreset(1), cb2DefaultPreset(2)],
-    livePreset: { ...cb2DefaultPreset(0), nome: 'LIVE Pedal' },
     orion: defaultOrionExtension(0),
     masterGlobal: 105,
     saidaMono: false,
@@ -94,16 +129,12 @@ function createInitialState(): SavedStudioState {
     const parsed = JSON.parse(raw) as Partial<SavedStudioState>;
     if (Array.isArray(parsed.presets) && parsed.presets.length === 3) {
       return {
-        mode: parsed.mode === 'pedal' ? 'pedal' : 'preset',
         slot: parsed.slot === 1 || parsed.slot === 2 ? parsed.slot : 0,
         presets: [
           { ...defaults.presets[0], ...parsed.presets[0] },
           { ...defaults.presets[1], ...parsed.presets[1] },
           { ...defaults.presets[2], ...parsed.presets[2] },
         ],
-        livePreset: parsed.livePreset
-          ? { ...defaults.livePreset, ...parsed.livePreset }
-          : defaults.livePreset,
         orion: parsed.orion
           ? {
               ...defaults.orion,
@@ -143,6 +174,37 @@ export default function App() {
 
   const [activeTab, setActiveTab] = useState<AppTab>('studio');
   const [selectedSituationId, setSelectedSituationId] = useState<string>('sit-01');
+  const [locale, setLocale] = useState<Locale>(() => loadSavedLocale());
+  const t = TRANSLATIONS[locale];
+  const [onboardingDismissed, setOnboardingDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('orion_onboarding_dismissed') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const handleDismissOnboarding = useCallback(() => {
+    setOnboardingDismissed(true);
+    try {
+      localStorage.setItem('orion_onboarding_dismissed', '1');
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const handleChangeLocale = useCallback((next: Locale) => {
+    setLocale(next);
+    saveLocale(next);
+    if (typeof document !== 'undefined') {
+      document.documentElement.lang = next;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.lang = locale;
+    }
+  }, [locale]);
 
   const [stageOpen, setStageOpen] = useState(false);
   const [tunerOpen, setTunerOpen] = useState(false);
@@ -154,6 +216,20 @@ export default function App() {
   const [selectedAudioInputId, setSelectedAudioInputId] = useState('');
   const [liveInputError, setLiveInputError] = useState('');
   const [meters, setMeters] = useState<EngineMeters>(ZERO_METERS);
+  const [latencyHint, setLatencyHint] = useState<AudioLatencyHint>(() => {
+    try {
+      const saved = localStorage.getItem('orion_audio_latency_hint');
+      if (saved === 'interactive' || saved === 'balanced' || saved === 'playback') {
+        return saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 'interactive';
+  });
+  const [audioDiagnostics, setAudioDiagnostics] = useState<AudioDiagnostics>(() =>
+    dspEngine.getAudioDiagnostics()
+  );
 
   // Web MIDI SysEx state
   const midiSupported =
@@ -183,10 +259,13 @@ export default function App() {
   });
   const [pedalBankBusy, setPedalBankBusy] = useState(false);
   const [pedalBankMsg, setPedalBankMsg] = useState('');
+  const [lastPedalBank, setLastPedalBank] = useState<{
+    bytes48: Uint8Array;
+    presets: [Cb2Preset, Cb2Preset, Cb2Preset];
+  } | null>(null);
   const [deviceInfo, setDeviceInfo] = useState<DeviceInfo20 | null>(null);
   const [usbLoopback, setUsbLoopback] = useState<boolean | null>(null);
   const [usbLoopbackBusy, setUsbLoopbackBusy] = useState(false);
-  const [pedalLiveSync, setPedalLiveSync] = useState(false);
 
   const midiAccessRef = useRef<MIDIAccess | null>(null);
   const midiInputRef = useRef<MIDIInput | null>(null);
@@ -198,6 +277,9 @@ export default function App() {
     len: number;
     resolve: (data: number[]) => void;
     reject: (err: Error) => void;
+  } | null>(null);
+  const midiAckWaiterRef = useRef<{
+    resolve: (status: number | null) => void;
   } | null>(null);
   const backupAbortRef = useRef(false);
   const logSeqRef = useRef(1);
@@ -216,12 +298,12 @@ export default function App() {
   const midiGestureTriedRef = useRef(false);
   const midiDeniedRef = useRef(false);
   const manualDisconnectRef = useRef(false);
-  const studioModeRef = useRef<'preset' | 'pedal'>(studio.mode);
   const readOnlyLockRef = useRef(readOnlyLock);
+  const pedalBankBusyRef = useRef(pedalBankBusy);
   const syncCuvaveAudioRef = useRef<((requestPerm?: boolean) => Promise<void>) | null>(null);
 
-  studioModeRef.current = studio.mode;
   readOnlyLockRef.current = readOnlyLock;
+  pedalBankBusyRef.current = pedalBankBusy;
 
   const activePreset = useMemo(() => studio.presets[studio.slot], [studio.presets, studio.slot]);
 
@@ -396,6 +478,7 @@ export default function App() {
         setSelectedAudioInputId(deviceId);
         setLiveInput(true);
         setIsPlaying(true);
+        setAudioDiagnostics(dspEngine.getAudioDiagnostics());
       } catch (err) {
         const denied = err instanceof Error && /denied|NotAllowed/i.test(err.name + err.message);
         if (denied) liveDeniedRef.current = true;
@@ -543,8 +626,51 @@ export default function App() {
     [syncCuvaveAudioInput, startLiveWithCuvaveDevice, stopLiveAudio]
   );
 
+  useEffect(() => {
+    let cancelled = false;
+    void dspEngine.setLatencyHint(latencyHint).then(() => {
+      if (!cancelled) setAudioDiagnostics(dspEngine.getAudioDiagnostics());
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [latencyHint]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void loadCustomIrSlots().then((savedSlots) => {
+      if (cancelled || savedSlots.length === 0) return;
+      setIrSlots((prev) => {
+        const bySlot = new Map(savedSlots.map((s) => [s.slot, s]));
+        return prev.map((item) => bySlot.get(item.slot) ?? item);
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const handleUpdateIrSlot = useCallback((slotObj: CustomIrSlot) => {
     setIrSlots((prev) => prev.map((item) => (item.slot === slotObj.slot ? slotObj : item)));
+    if (slotObj.isCustomWav) {
+      void saveCustomIrSlot(slotObj);
+    }
+  }, []);
+
+  const handleResetIrSlot = useCallback((slotNum: number) => {
+    const factory = buildFactoryIrSlots().find((item) => item.slot === slotNum);
+    if (!factory) return;
+    setIrSlots((prev) => prev.map((item) => (item.slot === slotNum ? factory : item)));
+    void deleteCustomIrSlot(slotNum);
+  }, []);
+
+  const handleChangeLatencyHint = useCallback((nextHint: AudioLatencyHint) => {
+    setLatencyHint(nextHint);
+    try {
+      localStorage.setItem('orion_audio_latency_hint', nextHint);
+    } catch {
+      // ignore storage errors
+    }
   }, []);
 
   const handleTapTempo = useCallback(() => {
@@ -572,12 +698,7 @@ export default function App() {
 
   const handleToggleBlockBit = useCallback(
     (bit: number) => {
-      handleChangePreset((p) => {
-        if (bit === 1 && p.cabSlot === 0) {
-          return { ...p, ativos: p.ativos | 2, cabSlot: 4 };
-        }
-        return { ...p, ativos: p.ativos ^ (1 << bit) };
-      });
+      handleChangePreset((p) => toggleCb2CoreBlock(p, bit as CoreBlockId));
     },
     [handleChangePreset]
   );
@@ -585,11 +706,11 @@ export default function App() {
   const handleSimulateFootswitchAction = useCallback(
     (action: FootswitchAction) => {
       if (action === 'preset_a') {
-        updateStudioWithUndo((p) => ({ ...p, mode: 'preset', slot: 0 }));
+        updateStudioWithUndo((p) => ({ ...p, slot: 0 }));
       } else if (action === 'preset_b') {
-        updateStudioWithUndo((p) => ({ ...p, mode: 'preset', slot: 1 }));
+        updateStudioWithUndo((p) => ({ ...p, slot: 1 }));
       } else if (action === 'preset_c') {
-        updateStudioWithUndo((p) => ({ ...p, mode: 'preset', slot: 2 }));
+        updateStudioWithUndo((p) => ({ ...p, slot: 2 }));
       } else if (action === 'toggle_boost') {
         handleChangeOrion((o) => ({ ...o, boostOn: !o.boostOn }));
       } else if (action === 'toggle_prefx') {
@@ -612,10 +733,7 @@ export default function App() {
         setFootswitchOpen(false);
         setTunerOpen(true);
       } else if (action === 'toggle_live_preset') {
-        updateStudioWithUndo((p) => ({
-          ...p,
-          mode: p.mode === 'preset' ? 'pedal' : 'preset',
-        }));
+        // Modo LIVE separado removido: a edição dos presets A/B/C já carrega ao vivo no pedal via mem 5.
       } else if (action === 'reverb_hold') {
         handleChangePreset((p) => ({
           ...p,
@@ -657,7 +775,7 @@ export default function App() {
     setPedalIdentity('');
     setDeviceInfo(null);
     setUsbLoopback(null);
-    setPedalLiveSync(false);
+    setLastPedalBank(null);
     if (errorReason) {
       setMidiError(errorReason);
       appendMidiLog('ERR', errorReason);
@@ -768,11 +886,20 @@ export default function App() {
           const info = decodeDeviceInfo20(payload);
           if (info) {
             setDeviceInfo(info);
+            const profile = getHardwareProfile(info.chipId);
+            if (profile.status !== 'verified') {
+              setReadOnlyLock(true);
+              setPedalBankMsg(
+                `Variante ${profile.name} (${formatChipIdHex(info.chipId)}) ainda não verificada — modo somente-leitura ativado por segurança.`
+              );
+              appendMidiLog(
+                'INFO',
+                `Trava automática ativada: ${profile.name} (${formatChipIdHex(info.chipId)}) aguardando verificação [HARDWARE]`
+              );
+            }
             appendMidiLog(
               'RX',
-              `Info Modelo 0x2100: ${info.chipName} (0x${info.chipId
-                .toString(16)
-                .toUpperCase()}) · IR Base 0x${info.irBase.toString(16).toUpperCase()} · Bloco ${info.blockSize} B`,
+              `Info Modelo 0x2100: ${info.chipName} (${formatChipIdHex(info.chipId)}) · Status: ${profile.status} · IR Base 0x${info.irBase.toString(16).toUpperCase()} · Bloco ${info.blockSize} B`,
               formatHex(payload)
             );
             return;
@@ -789,9 +916,12 @@ export default function App() {
             const decoded = decodeFactory16Bank(payload.slice(0, 48));
             setStudio((prev) => ({
               ...prev,
-              mode: 'preset',
               presets: decoded,
             }));
+            setLastPedalBank({
+              bytes48: encodeFactory16Bank(decoded),
+              presets: decoded,
+            });
             const summary = decoded
               .map((p, idx) => `${'ABC'[idx]}: ${AMP_MODELS[p.ampType]?.name ?? `Amp ${p.ampType}`}`)
               .join(' · ');
@@ -817,6 +947,11 @@ export default function App() {
 
       if (parsed.type === 0x00) {
         const st = parsed.content[0] ?? 0;
+        const ackWaiter = midiAckWaiterRef.current;
+        if (ackWaiter) {
+          midiAckWaiterRef.current = null;
+          ackWaiter.resolve(st);
+        }
         appendMidiLog(
           st === 0 ? 'RX' : 'ERR',
           st === 0 ? 'ACK 0x00 (Comando aceito pelo pedal)' : `ACK 0x00 com erro (${st})`,
@@ -869,9 +1004,6 @@ export default function App() {
       setUsbLoopback(null);
       setMem4Base(ESTADO.base);
       setMidiConnected(true);
-      if (studioModeRef.current === 'pedal' && !readOnlyLockRef.current) {
-        setPedalLiveSync(true);
-      }
       appendMidiLog('INFO', `Conectado: IN="${inPort.name}" · OUT="${outPort.name}"`);
 
       const idReq = identityRequest();
@@ -1599,7 +1731,6 @@ export default function App() {
     }) => {
       updateStudioWithUndo((prev) => ({
         ...prev,
-        mode: 'preset',
         presets: [
           { ...prev.presets[0], ...data.presets[0] },
           { ...prev.presets[1], ...data.presets[1] },
@@ -1649,9 +1780,12 @@ export default function App() {
       const decoded = decodeFactory16Bank(raw48);
       updateStudioWithUndo((prev) => ({
         ...prev,
-        mode: 'preset',
         presets: decoded,
       }));
+      setLastPedalBank({
+        bytes48: encodeFactory16Bank(decoded),
+        presets: decoded,
+      });
       const summary = summarizeBankAmps(decoded);
       appendMidiLog('RX', `3 presets atuais do pedal carregados (mem 5): ${summary}`, formatHex(raw48));
       setPedalBankMsg(`Presets do pedal carregados no Studio (A/B/C): ${summary}`);
@@ -1689,9 +1823,16 @@ export default function App() {
       const info = decodeDeviceInfo20(raw20);
       if (info) {
         setDeviceInfo(info);
+        const profile = getHardwareProfile(info.chipId);
+        if (profile.status !== 'verified') {
+          setReadOnlyLock(true);
+          setPedalBankMsg(
+            `Variante ${profile.name} (${formatChipIdHex(info.chipId)}) ainda não verificada — modo somente-leitura ativado por segurança.`
+          );
+        }
         appendMidiLog(
           'RX',
-          `Info Modelo 0x2100: ${info.chipName} (0x${info.chipId.toString(16).toUpperCase()}) · IR Base 0x${info.irBase.toString(16).toUpperCase()}`,
+          `Info Modelo 0x2100: ${info.chipName} (${formatChipIdHex(info.chipId)}) · Status: ${profile.status} · IR Base 0x${info.irBase.toString(16).toUpperCase()}`,
           formatHex(raw20)
         );
       }
@@ -1725,6 +1866,13 @@ export default function App() {
       setPedalBankMsg('Trava Somente-Leitura ativa: clique em "Destravar Pedal" ao lado para alternar o USB Loopback.');
       return;
     }
+    const gate = checkWriteAllowedForDevice(deviceInfo, 'usb_loopback');
+    if (!gate.allowed) {
+      setReadOnlyLock(true);
+      setPedalBankMsg(gate.reason);
+      appendMidiLog('ERR', gate.reason);
+      return;
+    }
     backupAbortRef.current = false;
     const nextState = !(usbLoopback ?? false);
     setUsbLoopbackBusy(true);
@@ -1748,60 +1896,44 @@ export default function App() {
     } finally {
       setUsbLoopbackBusy(false);
     }
-  }, [midiConnected, readOnlyLock, usbLoopback, handleSendSysEx, requestReadChunk, appendMidiLog]);
+  }, [midiConnected, readOnlyLock, deviceInfo, usbLoopback, handleSendSysEx, requestReadChunk, appendMidiLog]);
 
   const handleToggleReadOnlyLock = useCallback(() => {
     setReadOnlyLock((prev) => {
       const next = !prev;
       if (!next) {
         setPedalBankMsg(
-          'Pedal liberado para edição segura em RAM (Loopback e Testar/Sync Ao Vivo). Flash do firmware segue protegida.'
+          'Pedal liberado para edição segura (Loopback e sincronização ao vivo dos presets A/B/C). Flash do firmware segue protegida.'
         );
       } else {
-        setPedalLiveSync(false);
         setPedalBankMsg('Trava Somente-Leitura reativada.');
       }
       return next;
     });
   }, []);
 
-  const handleTogglePedalLiveSync = useCallback(() => {
-    if (!midiConnected) {
-      setPedalBankMsg('Conecte o pedal via USB-MIDI para usar o Sync Ao Vivo.');
-      return;
-    }
-    if (readOnlyLock) {
-      setPedalBankMsg('Clique em "Destravar Pedal" ao lado para liberar o Sync Ao Vivo.');
-      return;
-    }
-    setPedalLiveSync((v) => !v);
-  }, [midiConnected, readOnlyLock]);
+  const waitForMidiAck = useCallback((timeoutMs = 900): Promise<number | null> => {
+    return new Promise((resolve) => {
+      const timer = window.setTimeout(() => {
+        if (midiAckWaiterRef.current === entry) {
+          midiAckWaiterRef.current = null;
+        }
+        resolve(null);
+      }, timeoutMs);
+      const entry = {
+        resolve: (status: number | null) => {
+          window.clearTimeout(timer);
+          resolve(status);
+        },
+      };
+      midiAckWaiterRef.current = entry;
+    });
+  }, []);
 
-  const handleSendMem5LiveNow = useCallback(() => {
-    if (!midiConnected) {
-      setPedalBankMsg('Conecte o pedal via USB-MIDI para testar ao vivo.');
-      return;
-    }
-    if (readOnlyLock) {
-      setPedalBankMsg('Clique em "Destravar Pedal" ao lado para enviar mem 5 ao vivo para o pedal.');
-      return;
-    }
-    const targetSlot = studio.slot;
-    const bytes16 = encodeFactory16Preset(activePreset);
-    const frameBytes = mem5LiveWritePresetRequest(targetSlot, bytes16);
-    const ok = handleSendSysEx(
-      frameBytes,
-      `Ao Vivo mem 5 Slot ${'ABC'[targetSlot]} (0x${(MEM5_LIVE_FLAG | (targetSlot * 16))
-        .toString(16)
-        .toUpperCase()})`
-    );
-    if (ok) {
-      prevLiveMem5Ref.current = { slot: targetSlot, bytes: bytes16 };
-      setPedalBankMsg(
-        `Slot ${'ABC'[targetSlot]} enviado ao vivo em RAM (mem 5 · 0x80000000). Confira se o timbre mudou no pedal!`
-      );
-    }
-  }, [midiConnected, readOnlyLock, studio.slot, activePreset, handleSendSysEx]);
+  const flashSaveStatus = useCallback((label: string, durationMs = 1800) => {
+    setSaveStatus(label);
+    window.setTimeout(() => setSaveStatus(''), durationMs);
+  }, []);
 
   const handleSaveMem5Bank = useCallback(async () => {
     if (!midiConnected) {
@@ -1814,7 +1946,15 @@ export default function App() {
       );
       return;
     }
+    const gate = checkWriteAllowedForDevice(deviceInfo, 'mem5_save');
+    if (!gate.allowed) {
+      setReadOnlyLock(true);
+      setPedalBankMsg(gate.reason);
+      appendMidiLog('ERR', gate.reason);
+      return;
+    }
     backupAbortRef.current = false;
+    pedalBankBusyRef.current = true;
     setPedalBankBusy(true);
     setPedalBankMsg('Lendo backup de segurança e gravando 3 presets (A/B/C · 48 B) no pedal...');
     try {
@@ -1822,21 +1962,60 @@ export default function App() {
       appendMidiLog('INFO', 'Snapshot pré-gravação mem 5 @0 (48 B)', formatHex(preBackup));
 
       const bytes48 = encodeFactory16Bank(studio.presets);
+      // Preserva bytes reservados (13..15) originais de cada slot
+      for (let s = 0; s < 3; s++) {
+        const off = s * 16;
+        bytes48[off + 13] = preBackup[off + 13] & 0xff;
+        bytes48[off + 14] = preBackup[off + 14] & 0xff;
+        bytes48[off + 15] = preBackup[off + 15] & 0xff;
+      }
+
+      await new Promise((r) => window.setTimeout(r, 80));
+      const ackPromise = waitForMidiAck(900);
       const ok = handleSendSysEx(mem5SaveBankRequest(bytes48), 'Salvar 3 Presets (mem 5 @0 · 48 B)');
-      if (!ok) return;
+      if (!ok) {
+        midiAckWaiterRef.current = null;
+        setPedalBankMsg('Envio bloqueado ou pedal desconectado. Confira o log MIDI.');
+        return;
+      }
+
+      const ackStatus = await ackPromise;
+      if (ackStatus !== null && ackStatus !== 0) {
+        appendMidiLog('ERR', `Pedal recusou gravação mem 5 @0 (ACK erro=${ackStatus})`);
+        setPedalBankMsg(`Pedal recusou a gravação mem 5 (ACK erro ${ackStatus}). Confira o log MIDI.`);
+        return;
+      }
 
       await new Promise((r) => window.setTimeout(r, 420));
       const readback = await requestReadChunk(presetBankReadMem5Request(), 5, 0, 48);
       const matched = readback.length === 48 && readback.every((v, i) => v === bytes48[i]);
       if (matched) {
-        appendMidiLog('RX', 'Conferência mem 5 @0: 48/48 bytes gravados e confirmados');
+        setLastPedalBank({
+          bytes48,
+          presets: [
+            { ...studio.presets[0], ordem: [...studio.presets[0].ordem] },
+            { ...studio.presets[1], ordem: [...studio.presets[1].ordem] },
+            { ...studio.presets[2], ordem: [...studio.presets[2].ordem] },
+          ],
+        });
+        appendMidiLog(
+          'RX',
+          `Conferência mem 5 @0: 48/48 bytes gravados e confirmados (ACK=${ackStatus === null ? 'sem resposta' : ackStatus})`
+        );
         setPedalBankMsg(
           '3 presets (A/B/C) gravados e confirmados no pedal (48/48 bytes idênticos)!'
         );
       } else {
-        appendMidiLog('ERR', 'Conferência mem 5 @0 divergiu do enviado', formatHex(readback));
+        const diffs = Array.from(bytes48)
+          .map((v, i) => (readback[i] !== v ? i : -1))
+          .filter((i) => i >= 0);
+        appendMidiLog(
+          'ERR',
+          `Conferência mem 5 @0 divergiu (ACK=${ackStatus === null ? 'sem resposta' : ackStatus}, bytes: ${diffs.join(',')})`,
+          `ENVIADO: ${formatHex(bytes48)} | LIDO: ${formatHex(readback)}`
+        );
         setPedalBankMsg(
-          'A gravação foi enviada, mas a leitura de conferência divergiu. Confira o log MIDI.'
+          `Não gravado no pedal: ${diffs.length} byte(s) divergiram na leitura de conferência (ACK=${ackStatus === null ? 'sem resposta' : ackStatus}). Confira o log MIDI.`
         );
       }
     } catch (err) {
@@ -1844,30 +2023,177 @@ export default function App() {
       appendMidiLog('ERR', msg);
       setPedalBankMsg(`Erro ao salvar no pedal: ${msg}`);
     } finally {
+      midiAckWaiterRef.current = null;
+      pedalBankBusyRef.current = false;
       setPedalBankBusy(false);
     }
-  }, [midiConnected, readOnlyLock, studio.presets, handleSendSysEx, requestReadChunk, appendMidiLog]);
+  }, [
+    midiConnected,
+    readOnlyLock,
+    deviceInfo,
+    studio.presets,
+    handleSendSysEx,
+    requestReadChunk,
+    waitForMidiAck,
+    appendMidiLog,
+  ]);
 
-  const handleModeChange = useCallback(
-    (nextMode: 'preset' | 'pedal') => {
-      updateStudioWithUndo((p) => ({ ...p, mode: nextMode }));
-      if (nextMode === 'pedal') {
-        if (readOnlyLock) {
-          setPedalLiveSync(false);
-          setPedalBankMsg('Clique em "Destravar Pedal" ao lado para liberar o Sync Ao Vivo.');
-        } else {
-          setPedalLiveSync(true);
-        }
-      } else {
-        setPedalLiveSync(false);
+  // Salva apenas o preset ativo (A, B ou C) na memoria permanente via leitura-mescla-escrita (48 B)
+  const handleSaveActiveSlotToPedal = useCallback(async () => {
+    // Persiste localmente primeiro sem exibir falso-positivo "Salvo" antes da confirmacao do pedal
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(studio));
+    } catch {
+      // ignore storage quota errors
+    }
+
+    if (!midiConnected) {
+      flashSaveStatus('Salvo');
+      setPedalBankMsg('Salvo no navegador. Conecte o pedal via USB-MIDI para gravar neste slot.');
+      return;
+    }
+    if (readOnlyLock) {
+      flashSaveStatus('Salvo');
+      setPedalBankMsg(
+        'Salvo no navegador. Destrave o pedal para gravar este slot na memória permanente.'
+      );
+      return;
+    }
+    const gate = checkWriteAllowedForDevice(deviceInfo, 'mem5_save');
+    if (!gate.allowed) {
+      setReadOnlyLock(true);
+      flashSaveStatus('Bloqueado', 2200);
+      setPedalBankMsg(gate.reason);
+      appendMidiLog('ERR', gate.reason);
+      return;
+    }
+
+    const targetSlot = studio.slot;
+    const targetLetter = 'ABC'[targetSlot];
+    const presetToSave: Cb2Preset = {
+      ...studio.presets[targetSlot],
+      ordem: [...studio.presets[targetSlot].ordem],
+    };
+
+    backupAbortRef.current = false;
+    pedalBankBusyRef.current = true;
+    setPedalBankBusy(true);
+    setSaveStatus('');
+    setPedalBankMsg(
+      `Gravando apenas o slot ${targetLetter} no pedal (lendo backup de segurança e preservando os outros 2)...`
+    );
+    try {
+      const preBackup = await requestReadChunk(presetBankReadMem5Request(), 5, 0, 48);
+      appendMidiLog(
+        'INFO',
+        `Snapshot pré-gravação mem 5 @0 (48 B) · slot ${targetLetter}`,
+        formatHex(preBackup)
+      );
+
+      const preset16 = encodeFactory16Preset(presetToSave);
+      // Preserva bytes reservados (13..15) originais do firmware neste slot
+      const slotOff = targetSlot * 16;
+      preset16[13] = preBackup[slotOff + 13] & 0xff;
+      preset16[14] = preBackup[slotOff + 14] & 0xff;
+      preset16[15] = preBackup[slotOff + 15] & 0xff;
+      const merged48 = mergeSlotIntoBank48(preBackup, targetSlot, preset16);
+
+      await new Promise((r) => window.setTimeout(r, 80));
+      const ackPromise = waitForMidiAck(900);
+      const ok = handleSendSysEx(
+        mem5SaveBankRequest(merged48),
+        `Salvar Preset ${targetLetter} (mem 5 @0 · preserva demais)`
+      );
+      if (!ok) {
+        midiAckWaiterRef.current = null;
+        flashSaveStatus('Erro', 2200);
+        setPedalBankMsg(
+          `Não foi possível enviar o slot ${targetLetter} ao pedal. Confira a trava e o log MIDI.`
+        );
+        return;
       }
-    },
-    [updateStudioWithUndo, readOnlyLock]
-  );
 
-  // Auto-sync em tempo real via mem 5 + 0x80000000 (envia apenas os offsets alterados)
+      const ackStatus = await ackPromise;
+      if (ackStatus !== null && ackStatus !== 0) {
+        flashSaveStatus('Erro', 2200);
+        appendMidiLog(
+          'ERR',
+          `Pedal recusou gravação do slot ${targetLetter} (ACK erro=${ackStatus})`
+        );
+        setPedalBankMsg(
+          `Pedal recusou gravar o slot ${targetLetter} (ACK erro ${ackStatus}). Confira o log MIDI.`
+        );
+        return;
+      }
+
+      await new Promise((r) => window.setTimeout(r, 420));
+      const readback = await requestReadChunk(presetBankReadMem5Request(), 5, 0, 48);
+      const matched = readback.length === 48 && readback.every((v, i) => v === merged48[i]);
+      if (matched) {
+        setLastPedalBank((prev) => {
+          const basePresets: [Cb2Preset, Cb2Preset, Cb2Preset] = prev
+            ? [
+                { ...prev.presets[0], ordem: [...prev.presets[0].ordem] },
+                { ...prev.presets[1], ordem: [...prev.presets[1].ordem] },
+                { ...prev.presets[2], ordem: [...prev.presets[2].ordem] },
+              ]
+            : decodeFactory16Bank(Array.from(preBackup));
+          basePresets[targetSlot] = presetToSave;
+          return {
+            bytes48: merged48,
+            presets: basePresets,
+          };
+        });
+        flashSaveStatus('Salvo');
+        appendMidiLog(
+          'RX',
+          `Conferência mem 5 @0 (slot ${targetLetter}): 48/48 bytes confirmados (ACK=${ackStatus === null ? 'sem resposta' : ackStatus})`
+        );
+        setPedalBankMsg(
+          `Preset ${targetLetter} gravado e confirmado no pedal (os outros 2 slots foram preservados intactos).`
+        );
+      } else {
+        const slotSent = Array.from(merged48.slice(slotOff, slotOff + 13));
+        const slotRead = readback.slice(slotOff, slotOff + 13);
+        const diffs = Array.from(merged48)
+          .map((v, i) => (readback[i] !== v ? i : -1))
+          .filter((i) => i >= 0);
+        flashSaveStatus('Falhou', 2600);
+        appendMidiLog(
+          'ERR',
+          `Conferência mem 5 @0 (slot ${targetLetter}) divergiu (ACK=${ackStatus === null ? 'sem resposta' : ackStatus}, bytes: ${diffs.join(',')})`,
+          `SLOT ${targetLetter} ENVIADO: ${formatHex(slotSent)} | LIDO: ${formatHex(slotRead)}`
+        );
+        setPedalBankMsg(
+          `Não gravado no pedal: o slot ${targetLetter} voltou diferente na conferência (ACK=${ackStatus === null ? 'sem resposta' : ackStatus}). Enviado [${formatHex(slotSent)}] · Lido [${formatHex(slotRead)}].`
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : `Falha ao salvar slot ${targetLetter}.`;
+      flashSaveStatus('Erro', 2400);
+      appendMidiLog('ERR', msg);
+      setPedalBankMsg(`Erro ao salvar slot ${targetLetter} no pedal: ${msg}`);
+    } finally {
+      midiAckWaiterRef.current = null;
+      pedalBankBusyRef.current = false;
+      setPedalBankBusy(false);
+    }
+  }, [
+    studio,
+    midiConnected,
+    readOnlyLock,
+    deviceInfo,
+    handleSendSysEx,
+    requestReadChunk,
+    waitForMidiAck,
+    flashSaveStatus,
+    appendMidiLog,
+  ]);
+
+  // Auto-sync em tempo real via mem 5 + 0x80000000 (bloqueado automaticamente em variantes não verificadas)
   useEffect(() => {
-    if (!pedalLiveSync || !midiConnected || readOnlyLock) {
+    const liveGate = checkWriteAllowedForDevice(deviceInfo, 'mem5_live');
+    if (!midiConnected || readOnlyLock || !liveGate.allowed) {
       prevLiveMem5Ref.current = null;
       return;
     }
@@ -1876,6 +2202,7 @@ export default function App() {
     const prev = prevLiveMem5Ref.current;
 
     const timer = window.setTimeout(() => {
+      if (pedalBankBusyRef.current) return;
       if (!prev || prev.slot !== targetSlot) {
         const ok = handleSendSysEx(
           mem5LiveWritePresetRequest(targetSlot, next16),
@@ -1891,27 +2218,71 @@ export default function App() {
       }
       if (changedCount === 0) return;
 
-      if (changedCount > 3) {
-        const ok = handleSendSysEx(
-          mem5LiveWritePresetRequest(targetSlot, next16),
-          `Sync mem 5 Slot ${'ABC'[targetSlot]} (${changedCount} campos)`
-        );
-        if (ok) prevLiveMem5Ref.current = { slot: targetSlot, bytes: next16 };
-      } else {
-        for (let i = 0; i < 16; i++) {
-          if (prev.bytes[i] !== next16[i]) {
-            handleSendSysEx(
-              mem5LiveWriteByteRequest(targetSlot, i, next16[i]),
-              `Sync mem 5 ${'ABC'[targetSlot]}[${i}] = ${next16[i]}`
-            );
-          }
-        }
-        prevLiveMem5Ref.current = { slot: targetSlot, bytes: next16 };
-      }
+      // Envia o quadro completo de 16 B em uma única transação SysEx para evitar
+      // perda de pacotes ou dessincronia entre REV/DLY e as chaves SW IR/REV e SW MOD/DLY.
+      const ok = handleSendSysEx(
+        mem5LiveWritePresetRequest(targetSlot, next16),
+        `Sync mem 5 Slot ${'ABC'[targetSlot]} (16 B · ${changedCount} alt.)`
+      );
+      if (ok) prevLiveMem5Ref.current = { slot: targetSlot, bytes: next16 };
     }, 65);
 
     return () => window.clearTimeout(timer);
-  }, [pedalLiveSync, midiConnected, readOnlyLock, studio.mode, studio.slot, activePreset, handleSendSysEx]);
+  }, [midiConnected, readOnlyLock, deviceInfo, studio.slot, activePreset, handleSendSysEx]);
+
+  const slotDiffs = useMemo(
+    () => (lastPedalBank ? diffFactory16Banks(studio.presets, lastPedalBank.bytes48) : null),
+    [studio.presets, lastPedalBank]
+  );
+
+  const handleDuplicateSlot = useCallback(
+    (fromSlot: 0 | 1 | 2, toSlot: 0 | 1 | 2) => {
+      if (fromSlot === toSlot) return;
+      updateStudioWithUndo((prev) => ({
+        ...prev,
+        presets: duplicatePresetSlot(prev.presets, fromSlot, toSlot),
+        slot: toSlot,
+      }));
+      setPedalBankMsg(
+        `Slot ${'ABC'[fromSlot]} duplicado para ${'ABC'[toSlot]}. Use Desfazer para reverter.`
+      );
+    },
+    [updateStudioWithUndo]
+  );
+
+  const handleSwapSlots = useCallback(
+    (slotA: 0 | 1 | 2, slotB: 0 | 1 | 2) => {
+      if (slotA === slotB) return;
+      updateStudioWithUndo((prev) => ({
+        ...prev,
+        presets: swapPresetSlots(prev.presets, slotA, slotB),
+      }));
+      setPedalBankMsg(
+        `Slots ${'ABC'[slotA]} e ${'ABC'[slotB]} trocados de posição. Use Desfazer para reverter.`
+      );
+    },
+    [updateStudioWithUndo]
+  );
+
+  const handleRevertSlotFromPedal = useCallback(
+    (targetSlot: 0 | 1 | 2) => {
+      if (!lastPedalBank) return;
+      const savedPreset = lastPedalBank.presets[targetSlot];
+      updateStudioWithUndo((prev) => {
+        const nextPresets: [Cb2Preset, Cb2Preset, Cb2Preset] = [
+          prev.presets[0],
+          prev.presets[1],
+          prev.presets[2],
+        ];
+        nextPresets[targetSlot] = { ...savedPreset, ordem: [...savedPreset.ordem] };
+        return { ...prev, presets: nextPresets };
+      });
+      setPedalBankMsg(
+        `Slot ${'ABC'[targetSlot]} restaurado para o último estado lido/gravado do pedal (mem 5).`
+      );
+    },
+    [lastPedalBank, updateStudioWithUndo]
+  );
 
   const jumpToSituation = useCallback((sitId: string) => {
     setSelectedSituationId(sitId);
@@ -1933,25 +2304,25 @@ export default function App() {
                   ORION Cube Studio
                 </span>
                 <span
-                  title="Versão Alpha — uso experimental em hardware real"
+                  title={t.alphaTooltip}
                   className="text-[10px] font-mono-tab font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded border border-amber-500/40 bg-amber-500/10 text-amber-300 shrink-0"
                 >
                   ALPHA
                 </span>
               </div>
               <div className="text-[10px] font-mono-tab text-[#8E9BAE] hidden sm:block">
-                v0.1.0-alpha.1 · 48 kHz Estéreo · Web MIDI SysEx (Cuvave)
+                {t.appSubtitle}
               </div>
             </div>
           </div>
 
-          <nav aria-label="Seções principais" className="flex items-center gap-1 overflow-x-auto">
+          <nav aria-label={t.navMainAria} className="flex items-center gap-1 overflow-x-auto">
             {(
               [
-                { id: 'studio', label: 'Studio Linear' },
-                { id: 'analysis', label: 'Análise (11)' },
-                { id: 'memory', label: 'Memória & CPU' },
-                { id: 'midi', label: 'MIDI SysEx' },
+                { id: 'studio', label: t.navStudio },
+                { id: 'analysis', label: t.navAnalysis },
+                { id: 'memory', label: t.navMemory },
+                { id: 'midi', label: t.navMidi },
               ] as const
             ).map((tab) => {
               const active = activeTab === tab.id;
@@ -1972,50 +2343,57 @@ export default function App() {
             })}
           </nav>
 
-          <button
-            type="button"
-            onClick={() => {
-              if (!midiConnected) {
-                void handleConnectMidi();
-              } else {
-                handleDisconnectPedal();
-              }
-            }}
-            title={midiConnected ? 'Clique para desconectar do pedal' : 'Conectar à Cuvave / Cube Baby'}
-            aria-label={midiConnected ? 'Desconectar pedal' : 'Conectar pedal'}
-            className={`group h-8 px-3 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 border transition-colors ${
-              midiConnected
-                ? 'bg-emerald-500/15 border-emerald-500/60 text-emerald-300 hover:bg-red-500/15 hover:border-red-500/60 hover:text-red-300'
-                : 'bg-[#F1F5F9] hover:bg-white border-transparent text-[#0B0E14]'
-            }`}
-          >
-            {midiConnected ? (
-              <span className="inline-grid items-center">
-                <span className="[grid-area:1/1] flex items-center gap-1.5 group-hover:opacity-0 transition-opacity">
+          <div className="flex items-center gap-2 shrink-0">
+            <LanguageSwitcher locale={locale} onChange={handleChangeLocale} />
+            <button
+              type="button"
+              onClick={() => {
+                if (!midiConnected) {
+                  void handleConnectMidi();
+                } else {
+                  handleDisconnectPedal();
+                }
+              }}
+              title={midiConnected ? t.disconnectTitle : t.connectTitle}
+              aria-label={midiConnected ? t.disconnect : t.connectPedal}
+              className={`group h-8 px-3 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 border transition-colors ${
+                midiConnected
+                  ? 'bg-emerald-500/15 border-emerald-500/60 text-emerald-300 hover:bg-red-500/15 hover:border-red-500/60 hover:text-red-300'
+                  : 'bg-[#F1F5F9] hover:bg-white border-transparent text-[#0B0E14]'
+              }`}
+            >
+              {midiConnected ? (
+                <span className="inline-grid items-center">
+                  <span className="[grid-area:1/1] flex items-center gap-1.5 group-hover:opacity-0 transition-opacity">
+                    <Radio className="w-3.5 h-3.5" />
+                    {t.pedalConnected}
+                  </span>
+                  <span className="[grid-area:1/1] flex items-center justify-center gap-1.5 opacity-0 group-hover:opacity-100 transition-opacity">
+                    <Power className="w-3.5 h-3.5" />
+                    {t.disconnect}
+                  </span>
+                </span>
+              ) : (
+                <>
                   <Radio className="w-3.5 h-3.5" />
-                  Pedal Conectado
-                </span>
-                <span className="[grid-area:1/1] flex items-center justify-center gap-1.5 opacity-0 group-hover:opacity-100 transition-opacity">
-                  <Power className="w-3.5 h-3.5" />
-                  Desconectar
-                </span>
-              </span>
-            ) : (
-              <>
-                <Radio className="w-3.5 h-3.5" />
-                Conectar Pedal
-              </>
-            )}
-          </button>
+                  {t.connectPedal}
+                </>
+              )}
+            </button>
+          </div>
         </div>
       </header>
 
       {/* CONTEUDO PRINCIPAL */}
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-4">
+        {!midiConnected && !liveInput && !onboardingDismissed && (
+          <OnboardingBanner
+            locale={locale}
+            onDismiss={handleDismissOnboarding}
+          />
+        )}
         {activeTab === 'studio' && (
           <StudioLinearView
-            mode={studio.mode}
-            onModeChange={handleModeChange}
             slot={studio.slot}
             onSlotChange={(s) => updateStudioWithUndo((p) => ({ ...p, slot: s }))}
             presets={studio.presets}
@@ -2037,6 +2415,10 @@ export default function App() {
             saveStatus={saveStatus}
             irSlots={irSlots}
             onUpdateIrSlot={handleUpdateIrSlot}
+            onResetIrSlot={handleResetIrSlot}
+            latencyHint={latencyHint}
+            onChangeLatencyHint={handleChangeLatencyHint}
+            audioDiagnostics={audioDiagnostics}
             isPlaying={isPlaying}
             liveInput={liveInput}
             audioInputs={audioInputs}
@@ -2052,118 +2434,131 @@ export default function App() {
             midiConnected={midiConnected}
             readOnlyLock={readOnlyLock}
             onToggleReadOnlyLock={handleToggleReadOnlyLock}
-            pedalLiveSync={pedalLiveSync}
-            onTogglePedalLiveSync={handleTogglePedalLiveSync}
-            onSendMem5LiveNow={handleSendMem5LiveNow}
             onSaveMem5Bank={() => void handleSaveMem5Bank()}
+            onSaveActiveSlotToPedal={() => void handleSaveActiveSlotToPedal()}
             usbLoopback={usbLoopback}
             usbLoopbackBusy={usbLoopbackBusy}
             onToggleUsbLoopback={() => void handleToggleUsbLoopback()}
             onReadPedalBankMem5={() => void handleReadPedalBankMem5()}
             pedalBankBusy={pedalBankBusy}
             pedalBankMsg={pedalBankMsg}
+            slotDiffs={slotDiffs}
+            onDuplicateSlot={handleDuplicateSlot}
+            onSwapSlots={handleSwapSlots}
+            onRevertSlotFromPedal={lastPedalBank ? handleRevertSlotFromPedal : undefined}
             onImportBankFile={(f) => void handleImportBankFile(f)}
+            locale={locale}
           />
         )}
 
-        {activeTab === 'analysis' && (
-          <AnalysisView
-            selectedSituationId={selectedSituationId}
-            onSelectSituation={setSelectedSituationId}
-            onJumpToMemory={() => setActiveTab('memory')}
-            onJumpToStudio={() => setActiveTab('studio')}
-          />
-        )}
+        <Suspense
+          fallback={
+            <div className="bg-[#131822] border border-[#252E3F] rounded-xl p-8 text-center text-xs text-[#8E9BAE]">
+              {t.loadingModule}
+            </div>
+          }
+        >
+          {activeTab === 'analysis' && (
+            <AnalysisView
+              selectedSituationId={selectedSituationId}
+              onSelectSituation={setSelectedSituationId}
+              onJumpToMemory={() => setActiveTab('memory')}
+              onJumpToStudio={() => setActiveTab('studio')}
+            />
+          )}
 
-        {activeTab === 'memory' && <MemoryMapView onJumpToSituation={jumpToSituation} />}
+          {activeTab === 'memory' && <MemoryMapView onJumpToSituation={jumpToSituation} />}
 
-        {activeTab === 'midi' && (
-          <MidiSysExView
-            midiSupported={midiSupported}
-            midiConnected={midiConnected}
-            midiDeviceName={midiDeviceName}
-            midiError={midiError}
-            onConnectMidi={() => void handleConnectMidi()}
-            onDisconnectMidi={handleDisconnectPedal}
-            onSendSysEx={handleSendSysEx}
-            readOnlyLock={readOnlyLock}
-            onToggleReadOnlyLock={handleToggleReadOnlyLock}
-            pedalHeader={pedalHeader}
-            pedalMeter={pedalMeter}
-            pedalIdentity={pedalIdentity}
-            activePreset={activePreset}
-            presets={studio.presets}
-            orion={studio.orion}
-            slot={studio.slot}
-            mode={studio.mode}
-            masterGlobal={studio.masterGlobal}
-            saidaMono={studio.saidaMono}
-            logs={midiLogs}
-            onClearLogs={() => setMidiLogs([])}
-            onImportFullBank={handleImportFullBank}
-            onJumpToSituation={jumpToSituation}
-            flashBackup={flashBackup}
-            onRunVariantProbe={() => void handleRunVariantProbe()}
-            onRunDataBackup={() => void handleRunDataBackup()}
-            onRunFullFlashBackup={() => void handleRunFullFlashBackup()}
-            onCancelBackup={handleCancelBackup}
-            midiInputs={midiInputs}
-            midiOutputs={midiOutputs}
-            selectedInId={selectedInId}
-            selectedOutId={selectedOutId}
-            onSelectMidiPorts={handleSelectMidiPorts}
-            mem4Base={mem4Base}
-            deviceInfo={deviceInfo}
-            usbLoopback={usbLoopback}
-            usbLoopbackBusy={usbLoopbackBusy}
-            pedalLiveSync={pedalLiveSync}
-            onTogglePedalLiveSync={handleTogglePedalLiveSync}
-            onReadDeviceInfo={() => void handleReadDeviceInfo()}
-            onReadUsbLoopback={() => void handleReadUsbLoopback()}
-            onToggleUsbLoopback={() => void handleToggleUsbLoopback()}
-            onSendMem5LiveNow={handleSendMem5LiveNow}
-            onSaveMem5Bank={() => void handleSaveMem5Bank()}
-            onReadPedalBankMem5={() => void handleReadPedalBankMem5()}
-            pedalBankBusy={pedalBankBusy}
-            pedalBankMsg={pedalBankMsg}
-          />
-        )}
+          {activeTab === 'midi' && (
+            <MidiSysExView
+              midiSupported={midiSupported}
+              midiConnected={midiConnected}
+              midiDeviceName={midiDeviceName}
+              midiError={midiError}
+              onConnectMidi={() => void handleConnectMidi()}
+              onDisconnectMidi={handleDisconnectPedal}
+              onSendSysEx={handleSendSysEx}
+              readOnlyLock={readOnlyLock}
+              onToggleReadOnlyLock={handleToggleReadOnlyLock}
+              pedalHeader={pedalHeader}
+              pedalMeter={pedalMeter}
+              pedalIdentity={pedalIdentity}
+              activePreset={activePreset}
+              presets={studio.presets}
+              orion={studio.orion}
+              slot={studio.slot}
+              masterGlobal={studio.masterGlobal}
+              saidaMono={studio.saidaMono}
+              logs={midiLogs}
+              onClearLogs={() => setMidiLogs([])}
+              onImportFullBank={handleImportFullBank}
+              onJumpToSituation={jumpToSituation}
+              flashBackup={flashBackup}
+              onRunVariantProbe={() => void handleRunVariantProbe()}
+              onRunDataBackup={() => void handleRunDataBackup()}
+              onRunFullFlashBackup={() => void handleRunFullFlashBackup()}
+              onCancelBackup={handleCancelBackup}
+              midiInputs={midiInputs}
+              midiOutputs={midiOutputs}
+              selectedInId={selectedInId}
+              selectedOutId={selectedOutId}
+              onSelectMidiPorts={handleSelectMidiPorts}
+              mem4Base={mem4Base}
+              deviceInfo={deviceInfo}
+              usbLoopback={usbLoopback}
+              usbLoopbackBusy={usbLoopbackBusy}
+              onReadDeviceInfo={() => void handleReadDeviceInfo()}
+              onReadUsbLoopback={() => void handleReadUsbLoopback()}
+              onToggleUsbLoopback={() => void handleToggleUsbLoopback()}
+              onSaveMem5Bank={() => void handleSaveMem5Bank()}
+              onReadPedalBankMem5={() => void handleReadPedalBankMem5()}
+              pedalBankBusy={pedalBankBusy}
+              pedalBankMsg={pedalBankMsg}
+            />
+          )}
+        </Suspense>
       </main>
 
-      {/* MODAIS DE PALCO, AFINADOR E PES */}
-      <StageModal
-        open={stageOpen}
-        onClose={() => setStageOpen(false)}
-        mode={studio.mode}
-        onModeChange={handleModeChange}
-        slot={studio.slot}
-        onSlotChange={(s) => updateStudioWithUndo((p) => ({ ...p, slot: s }))}
-        presets={studio.presets}
-        activePreset={activePreset}
-        orion={studio.orion}
-        onToggleBoost={() => handleChangeOrion((o) => ({ ...o, boostOn: !o.boostOn }))}
-        onToggleBlockBit={handleToggleBlockBit}
-        onTapTempo={handleTapTempo}
-        onOpenTuner={() => {
-          setStageOpen(false);
-          setTunerOpen(true);
-        }}
-        meters={meters}
-      />
+      {/* MODAIS DE PALCO, AFINADOR E PES (carregados sob demanda) */}
+      <Suspense fallback={null}>
+        {stageOpen && (
+          <StageModal
+            open={stageOpen}
+            onClose={() => setStageOpen(false)}
+            slot={studio.slot}
+            onSlotChange={(s) => updateStudioWithUndo((p) => ({ ...p, slot: s }))}
+            presets={studio.presets}
+            activePreset={activePreset}
+            orion={studio.orion}
+            onToggleBoost={() => handleChangeOrion((o) => ({ ...o, boostOn: !o.boostOn }))}
+            onToggleBlockBit={handleToggleBlockBit}
+            onTapTempo={handleTapTempo}
+            onOpenTuner={() => {
+              setStageOpen(false);
+              setTunerOpen(true);
+            }}
+            meters={meters}
+          />
+        )}
 
-      <TunerModal
-        open={tunerOpen}
-        onClose={() => setTunerOpen(false)}
-        audioDeviceId={selectedAudioInputId}
-      />
+        {tunerOpen && (
+          <TunerModal
+            open={tunerOpen}
+            onClose={() => setTunerOpen(false)}
+            audioDeviceId={selectedAudioInputId}
+          />
+        )}
 
-      <FootswitchModal
-        open={footswitchOpen}
-        onClose={() => setFootswitchOpen(false)}
-        footswitches={studio.orion.footswitches}
-        onChange={(nextFs) => handleChangeOrion((o) => ({ ...o, footswitches: nextFs }))}
-        onSimulateAction={handleSimulateFootswitchAction}
-      />
+        {footswitchOpen && (
+          <FootswitchModal
+            open={footswitchOpen}
+            onClose={() => setFootswitchOpen(false)}
+            footswitches={studio.orion.footswitches}
+            onChange={(nextFs) => handleChangeOrion((o) => ({ ...o, footswitches: nextFs }))}
+            onSimulateAction={handleSimulateFootswitchAction}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }

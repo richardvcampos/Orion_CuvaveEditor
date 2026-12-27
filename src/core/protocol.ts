@@ -483,6 +483,30 @@ export function cb2DefaultPreset(slot: number): Cb2Preset {
   };
 }
 
+export function toggleCb2CoreBlock(prev: Cb2Preset, blk: CoreBlockId): Cb2Preset {
+  const bit = 1 << blk;
+  const turningOn = (prev.ativos & bit) === 0;
+  if (blk === 1 && prev.cabSlot === 0) {
+    return { ...prev, ativos: prev.ativos | 2, cabSlot: 4 };
+  }
+  if (blk === 3 && turningOn) {
+    return {
+      ...prev,
+      ativos: prev.ativos | 8,
+      dlyMix: prev.dlyMix <= 0 ? 25 : prev.dlyMix,
+      dlyFb: prev.dlyFb <= 0 ? 35 : prev.dlyFb,
+    };
+  }
+  if (blk === 4 && turningOn) {
+    return {
+      ...prev,
+      ativos: prev.ativos | 16,
+      revMix: prev.revMix <= 0 ? 33 : prev.revMix,
+    };
+  }
+  return { ...prev, ativos: prev.ativos ^ bit };
+}
+
 export function defaultFootswitchMap(): FootswitchMap {
   return {
     presetMode: {
@@ -1180,18 +1204,23 @@ export const FACTORY_16_LABELS = [
 
 export function encodeFactory16Preset(p: Cb2Preset): Uint8Array {
   const b = new Uint8Array(16);
+  const ampOn = (p.ativos & 1) !== 0;
+  const cabOn = (p.ativos & 2) !== 0 && p.cabSlot > 0;
+  const modOn = (p.ativos & 4) !== 0;
+  const dlyOn = (p.ativos & 8) !== 0;
+  const revOn = (p.ativos & 16) !== 0;
+
   b[0] = clampInt(p.ampType, 0, 8);
   b[1] = clampInt((p.ampGain / 100) * 7, 0, 7);
   b[2] = clampInt(p.ampToneFab, 0, 15);
-  b[3] = clampInt((p.revMix / 100) * 9, 0, 9);
+  b[3] = !revOn || p.revMix <= 0 ? 0 : clampInt((p.revMix / 100) * 9, 1, 9);
   b[4] = clampInt((p.dlyFb / 100) * 127, 0, 127);
   b[5] = clampInt(p.presetVol, 0, 127);
   b[6] = clampInt((p.dlyTimeMs * 48 - 2400) / 450, 0, 31);
-  b[7] = p.dlyMix <= 0 ? 0 : clampInt((p.dlyMix / 100) * 117, 1, 127);
+  b[7] = !dlyOn || p.dlyMix <= 0 ? 0 : clampInt((p.dlyMix / 100) * 117, 1, 127);
 
-  const modOrDlyOn = (p.ativos & 4) !== 0 || (p.ativos & 8) !== 0;
-  if (!(p.ativos & 4) && modOrDlyOn) {
-    b[8] = 7; // Mod desligado enquanto Delay esta ligado (identico ao Preset B)
+  if (!modOn) {
+    b[8] = 7; // Mod desligado (valores 7/8 = OFF no firmware de fábrica)
   } else if (p.modTipo === 2) {
     const step = clampInt(((p.modRate - 20) / 65) * 6, 0, 6);
     b[8] = 9 + step; // Phaser (9..15)
@@ -1200,10 +1229,10 @@ export function encodeFactory16Preset(p: Cb2Preset): Uint8Array {
     b[8] = 6 - step; // Chorus (6..0)
   }
 
-  b[9] = clampInt(p.cabSlot, 0, 8);
-  b[10] = (p.ativos & 2) !== 0 || (p.ativos & 16) !== 0 ? 1 : 0;
-  b[11] = (p.ativos & 4) !== 0 || (p.ativos & 8) !== 0 ? 1 : 0;
-  b[12] = (p.ativos & 1) !== 0 ? 1 : 0;
+  b[9] = cabOn ? clampInt(p.cabSlot, 0, 8) : 0;
+  b[10] = cabOn || revOn ? 1 : 0;
+  b[11] = modOn || dlyOn ? 1 : 0;
+  b[12] = ampOn ? 1 : 0;
   b[13] = 0;
   b[14] = 0;
   b[15] = 0;
@@ -1216,6 +1245,63 @@ export function encodeFactory16Bank(presets: readonly [Cb2Preset, Cb2Preset, Cb2
     out.set(encodeFactory16Preset(presets[i]), i * 16);
   }
   return out;
+}
+
+export interface SlotDiffSummary {
+  slot: 0 | 1 | 2;
+  changed: boolean;
+  changedLabels: string[];
+}
+
+export function diffFactory16Banks(
+  currentPresets: readonly [Cb2Preset, Cb2Preset, Cb2Preset],
+  baselineBytes48: Uint8Array | readonly number[]
+): [SlotDiffSummary, SlotDiffSummary, SlotDiffSummary] {
+  const current48 = encodeFactory16Bank(currentPresets);
+  const result: SlotDiffSummary[] = [];
+  for (let s = 0; s < 3; s++) {
+    const slot = s as 0 | 1 | 2;
+    const baseOff = s * 16;
+    const changedLabels: string[] = [];
+    // Compara apenas bytes ativos (0..12); bytes 13..15 sao reservados e sempre gravados como 0.
+    for (let i = 0; i < 13; i++) {
+      if ((current48[baseOff + i] ?? 0) !== ((baselineBytes48[baseOff + i] ?? 0) & 0xff)) {
+        changedLabels.push(FACTORY_16_LABELS[i]);
+      }
+    }
+    result.push({ slot, changed: changedLabels.length > 0, changedLabels });
+  }
+  return [result[0], result[1], result[2]];
+}
+
+export function duplicatePresetSlot(
+  presets: readonly [Cb2Preset, Cb2Preset, Cb2Preset],
+  fromSlot: 0 | 1 | 2,
+  toSlot: 0 | 1 | 2
+): [Cb2Preset, Cb2Preset, Cb2Preset] {
+  const next: [Cb2Preset, Cb2Preset, Cb2Preset] = [presets[0], presets[1], presets[2]];
+  if (fromSlot === toSlot) return next;
+  const src = presets[fromSlot];
+  next[toSlot] = {
+    ...src,
+    ordem: [...src.ordem],
+    nome: (src.nome || `Preset ${'ABC'[fromSlot]}`).slice(0, 15),
+  };
+  return next;
+}
+
+export function swapPresetSlots(
+  presets: readonly [Cb2Preset, Cb2Preset, Cb2Preset],
+  slotA: 0 | 1 | 2,
+  slotB: 0 | 1 | 2
+): [Cb2Preset, Cb2Preset, Cb2Preset] {
+  const next: [Cb2Preset, Cb2Preset, Cb2Preset] = [presets[0], presets[1], presets[2]];
+  if (slotA === slotB) return next;
+  const a = presets[slotA];
+  const b = presets[slotB];
+  next[slotA] = { ...b, ordem: [...b.ordem] };
+  next[slotB] = { ...a, ordem: [...a.ordem] };
+  return next;
 }
 
 // Edicao ao vivo no firmware de fabrica: bit 0x80000000 aplica na hora sem gravar na Flash
@@ -1239,6 +1325,28 @@ export function mem5LiveWritePresetRequest(slot: 0 | 1 | 2, bytes16: Uint8Array 
 export function mem5SaveBankRequest(bytes48: Uint8Array | number[]): number[] {
   if (!bytes48 || bytes48.length !== 48) throw new Error('Banco mem 5 exige exatamente 48 bytes');
   return frame(0x22, [5, ...le32(0), 48, 0, 0, ...Array.from(bytes48, (b) => b & 0xff)]);
+}
+
+// Mescla apenas os 16 bytes do slot alvo (A=0, B=1, C=2) preservando os outros 2 slots intactos
+export function mergeSlotIntoBank48(
+  currentBank48: Uint8Array | readonly number[],
+  slot: 0 | 1 | 2,
+  preset16: Uint8Array | readonly number[]
+): Uint8Array {
+  if (!currentBank48 || currentBank48.length !== 48) {
+    throw new Error('Banco atual mem 5 exige exatamente 48 bytes');
+  }
+  if (!Number.isInteger(slot) || slot < 0 || slot > 2) {
+    throw new Error('Slot mem 5 inválido');
+  }
+  if (!preset16 || preset16.length !== 16) {
+    throw new Error('Preset mem 5 exige exatamente 16 bytes');
+  }
+  const merged = new Uint8Array(48);
+  for (let i = 0; i < 48; i++) merged[i] = currentBank48[i] & 0xff;
+  const offset = slot * 16;
+  for (let i = 0; i < 16; i++) merged[offset + i] = preset16[i] & 0xff;
+  return merged;
 }
 
 // ---------- Identificacao estrita de portas MIDI e Audio da Cuvave / Cube Baby ----------

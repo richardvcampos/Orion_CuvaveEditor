@@ -6,8 +6,6 @@ import type { Cb2Preset, OrionExtension } from '../types/cubebaby';
 interface StageModalProps {
   open: boolean;
   onClose: () => void;
-  mode: 'preset' | 'pedal';
-  onModeChange: (m: 'preset' | 'pedal') => void;
   slot: 0 | 1 | 2;
   onSlotChange: (s: 0 | 1 | 2) => void;
   presets: [Cb2Preset, Cb2Preset, Cb2Preset];
@@ -23,8 +21,6 @@ interface StageModalProps {
 export const StageModal: React.FC<StageModalProps> = ({
   open,
   onClose,
-  mode,
-  onModeChange,
   slot,
   onSlotChange,
   presets,
@@ -75,26 +71,6 @@ export const StageModal: React.FC<StageModalProps> = ({
           <span className="font-display text-lg font-bold tracking-wide text-amber-400">
             ORION STAGE
           </span>
-          <div className="flex items-center bg-[#131822] border border-[#252E3F] rounded-lg p-1">
-            <button
-              type="button"
-              onClick={() => onModeChange('preset')}
-              className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
-                mode === 'preset' ? 'bg-[#F1F5F9] text-[#0B0E14]' : 'text-[#8E9BAE] hover:text-white'
-              }`}
-            >
-              PRESET
-            </button>
-            <button
-              type="button"
-              onClick={() => onModeChange('pedal')}
-              className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
-                mode === 'pedal' ? 'bg-[#F1F5F9] text-[#0B0E14]' : 'text-[#8E9BAE] hover:text-white'
-              }`}
-            >
-              LIVE
-            </button>
-          </div>
         </div>
 
         <div className="flex items-center gap-3">
@@ -120,7 +96,7 @@ export const StageModal: React.FC<StageModalProps> = ({
       <div className="flex-1 flex flex-col items-center justify-center gap-8 my-6 max-w-5xl mx-auto w-full">
         <div className="text-center space-y-2">
           <div className="text-xs font-mono-tab tracking-widest uppercase text-[#8E9BAE]">
-            {mode === 'preset' ? `SLOT ${'ABC'[slot]} ATIVO` : 'MODO LIVE DIRETO'} · ENTRADA{' '}
+            {`SLOT ${'ABC'[slot]} ATIVO`} · ENTRADA{' '}
             {meters.inClip ? (
               <span className="text-red-400 font-semibold">CLIP ADC</span>
             ) : (
@@ -139,15 +115,12 @@ export const StageModal: React.FC<StageModalProps> = ({
         {/* Seletor gigante A / B / C */}
         <div className="grid grid-cols-3 gap-4 w-full">
           {([0, 1, 2] as const).map((idx) => {
-            const isSel = mode === 'preset' && slot === idx;
+            const isSel = slot === idx;
             return (
               <button
                 key={idx}
                 type="button"
-                onClick={() => {
-                  onModeChange('preset');
-                  onSlotChange(idx);
-                }}
+                onClick={() => onSlotChange(idx)}
                 className={`py-6 px-4 rounded-xl border text-left transition-all ${
                   isSel
                     ? 'bg-amber-500 text-[#0B0E14] border-amber-400 shadow-lg'

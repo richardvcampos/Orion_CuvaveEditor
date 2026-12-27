@@ -6,7 +6,7 @@
 >
 > **Hardware Safety Notice:** Always export a full Flash/Data backup before writing presets to your physical pedal. Destructive Flash erase opcodes (`0x21`, `0x24`) are blocked at the protocol layer, and only verified `mem 5` preset writes and USB Loopback toggles are enabled, **but you use this Alpha software with physical hardware at your own risk.**
 
-[🇧🇷 Ler em Português (Brasil)](README.pt-BR.md) · [Protocol Notes (Alpha)](docs/PROTOCOL.md) · [Architecture](docs/ARCHITECTURE.md) · [Changelog](CHANGELOG.md) · [Security & Hardware Safety](SECURITY.md)
+[🇧🇷 Ler em Português (Brasil)](README.pt-BR.md) · [Status & Roadmap](docs/ROADMAP.md) · [Protocol Notes (Alpha)](docs/PROTOCOL.md) · [Architecture](docs/ARCHITECTURE.md) · [Changelog](CHANGELOG.md) · [Security & Hardware Safety](SECURITY.md)
 
 ---
 
@@ -116,7 +116,8 @@ Optional environment variables: `VITE_LIVE_APP_URL` and `VITE_GITHUB_URL`.
 .
 ├── docs/
 │   ├── ARCHITECTURE.md       # System & audio/MIDI architecture (Alpha)
-│   └── PROTOCOL.md           # Reverse-engineered SysEx protocol notes (Alpha)
+│   ├── PROTOCOL.md           # Reverse-engineered SysEx protocol notes (Alpha)
+│   └── ROADMAP.md            # Project status, verified matrix, and prioritized roadmap
 ├── src/
 │   ├── audio/
 │   │   └── dspEngine.ts      # 48 kHz Web Audio live engine & minimum-phase IR loader

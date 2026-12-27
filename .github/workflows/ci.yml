@@ -26,6 +26,9 @@ jobs:
       - name: TypeScript type-check
         run: npm run lint
 
+      - name: Unit tests (protocol & Cuvave filters)
+        run: npm test
+
       - name: Production Vite build (Studio)
         run: npm run build
 

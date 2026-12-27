@@ -2,10 +2,13 @@ import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
+  ArrowLeftRight,
   ArrowRight,
   Check,
+  Copy,
   FolderOpen,
   Lock,
+  RotateCcw,
   Save,
   Sliders,
   Undo2,
@@ -25,8 +28,16 @@ import {
   cb2DelayEffectiveMs,
   cb2HasStereoBeforeMono,
   cb2MinimaxSplit,
+  toggleCb2CoreBlock,
+  type SlotDiffSummary,
 } from '../core/protocol';
-import { decodeWavTo512Taps, type EngineMeters } from '../audio/dspEngine';
+import { TRANSLATIONS, type Locale } from '../core/i18n';
+import {
+  decodeWavTo512Taps,
+  type AudioDiagnostics,
+  type AudioLatencyHint,
+  type EngineMeters,
+} from '../audio/dspEngine';
 import type {
   Cb2Preset,
   CoreBlockId,
@@ -43,8 +54,6 @@ import { Knob } from './Knob';
 import { PedalArt } from './PedalArt';
 
 interface StudioLinearViewProps {
-  mode: 'preset' | 'pedal';
-  onModeChange: (m: 'preset' | 'pedal') => void;
   slot: 0 | 1 | 2;
   onSlotChange: (s: 0 | 1 | 2) => void;
   presets: [Cb2Preset, Cb2Preset, Cb2Preset];
@@ -62,6 +71,10 @@ interface StudioLinearViewProps {
   saveStatus: string;
   irSlots: CustomIrSlot[];
   onUpdateIrSlot: (slotObj: CustomIrSlot) => void;
+  onResetIrSlot?: (slot: number) => void;
+  latencyHint?: AudioLatencyHint;
+  onChangeLatencyHint?: (hint: AudioLatencyHint) => void;
+  audioDiagnostics?: AudioDiagnostics;
   isPlaying: boolean;
   liveInput: boolean;
   audioInputs: { deviceId: string; label: string }[];
@@ -77,17 +90,20 @@ interface StudioLinearViewProps {
   midiConnected: boolean;
   readOnlyLock: boolean;
   onToggleReadOnlyLock: () => void;
-  pedalLiveSync: boolean;
-  onTogglePedalLiveSync: () => void;
-  onSendMem5LiveNow: () => void;
-  onSaveMem5Bank: () => void;
+  onSaveMem5Bank?: () => void;
+  onSaveActiveSlotToPedal?: () => void;
   usbLoopback: boolean | null;
   usbLoopbackBusy: boolean;
   onToggleUsbLoopback: () => void;
   onReadPedalBankMem5: () => void;
   pedalBankBusy: boolean;
   pedalBankMsg: string;
+  slotDiffs?: [SlotDiffSummary, SlotDiffSummary, SlotDiffSummary] | null;
+  onDuplicateSlot?: (fromSlot: 0 | 1 | 2, toSlot: 0 | 1 | 2) => void;
+  onSwapSlots?: (slotA: 0 | 1 | 2, slotB: 0 | 1 | 2) => void;
+  onRevertSlotFromPedal?: (targetSlot: 0 | 1 | 2) => void;
   onImportBankFile: (file: File) => void;
+  locale?: Locale;
 }
 
 const CORE_TO_KEY: Record<CoreBlockId, Exclude<StudioBlockKey, 'input' | 'prefx' | 'drive'>> = {
@@ -99,8 +115,6 @@ const CORE_TO_KEY: Record<CoreBlockId, Exclude<StudioBlockKey, 'input' | 'prefx'
 };
 
 export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
-  mode,
-  onModeChange,
   slot,
   onSlotChange,
   presets,
@@ -118,6 +132,10 @@ export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
   saveStatus,
   irSlots,
   onUpdateIrSlot,
+  onResetIrSlot,
+  latencyHint = 'interactive',
+  onChangeLatencyHint,
+  audioDiagnostics,
   isPlaying,
   liveInput,
   audioInputs,
@@ -133,26 +151,33 @@ export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
   midiConnected,
   readOnlyLock,
   onToggleReadOnlyLock,
-  pedalLiveSync,
-  onTogglePedalLiveSync,
-  onSendMem5LiveNow,
   onSaveMem5Bank,
+  onSaveActiveSlotToPedal,
   usbLoopback,
   usbLoopbackBusy,
   onToggleUsbLoopback,
   onReadPedalBankMem5,
   pedalBankBusy,
   pedalBankMsg,
+  slotDiffs = null,
+  onDuplicateSlot,
+  onSwapSlots,
+  onRevertSlotFromPedal,
   onImportBankFile,
+  locale = 'pt-BR',
 }) => {
+  const t = TRANSLATIONS[locale];
   const [selectedBlock, setSelectedBlock] = useState<StudioBlockKey>('amp');
   const [dragCoreIdx, setDragCoreIdx] = useState<number | null>(null);
   const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
   const [irMinPhase, setIrMinPhase] = useState<boolean>(true);
   const [irUploadMsg, setIrUploadMsg] = useState<string>('');
-  const [confirmSavePedal, setConfirmSavePedal] = useState<boolean>(false);
+  const [bankMenuOpen, setBankMenuOpen] = useState<boolean>(false);
   const irInputRef = useRef<HTMLInputElement | null>(null);
   const bankFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const activeSlotDiff = slotDiffs?.[slot] ?? null;
+  const isActiveSlotDirty = !!activeSlotDiff?.changed;
 
   const minimax = useMemo(() => cb2MinimaxSplit(activePreset), [activePreset]);
   const stereoWarn = useMemo(() => cb2HasStereoBeforeMono(activePreset), [activePreset]);
@@ -179,12 +204,7 @@ export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
   };
 
   const toggleCoreBypass = (blk: CoreBlockId) => {
-    onChangePreset((prev) => {
-      if (blk === 1 && prev.cabSlot === 0) {
-        return { ...prev, ativos: prev.ativos | 2, cabSlot: 4 };
-      }
-      return { ...prev, ativos: prev.ativos ^ (1 << blk) };
-    });
+    onChangePreset((prev) => toggleCb2CoreBlock(prev, blk));
   };
 
   const moveCoreBlock = (fromIdx: number, toIdx: number) => {
@@ -261,49 +281,40 @@ export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
         className="bg-[#131822] border border-[#252E3F] rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
       >
         <div className="flex flex-wrap items-center gap-2.5">
-          {/* PRESET | LIVE (LIVE ativa Sync Ao Vivo no pedal e exibe Testar no Pedal) */}
-          <div className="flex items-center bg-[#0B0E14] border border-[#252E3F] rounded-lg p-0.5">
-            <button
-              type="button"
-              onClick={() => onModeChange('preset')}
-              className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
-                mode === 'preset' ? 'bg-[#F1F5F9] text-[#0B0E14]' : 'text-[#8E9BAE] hover:text-white'
-              }`}
-            >
-              PRESET
-            </button>
-            <button
-              type="button"
-              onClick={() => onModeChange('pedal')}
-              title="Modo LIVE: aplica este timbre ao vivo no pedal e sincroniza cada giro de knob automaticamente"
-              className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
-                mode === 'pedal'
-                  ? pedalLiveSync && midiConnected && !readOnlyLock
-                    ? 'bg-emerald-400 text-[#0B0E14]'
-                    : 'bg-[#F1F5F9] text-[#0B0E14]'
-                  : 'text-[#8E9BAE] hover:text-white'
-              }`}
-            >
-              LIVE
-            </button>
-          </div>
-
           {/* A | B | C */}
           <div className="flex items-center gap-1">
             {([0, 1, 2] as const).map((idx) => {
               const active = slot === idx;
+              const diff = slotDiffs?.[idx];
+              const isDirty = Boolean(diff?.changed);
+              const presetTitle = presets[idx]?.nome || `Preset ${'ABC'[idx]}`;
               return (
                 <button
                   key={idx}
                   type="button"
                   onClick={() => onSlotChange(idx)}
-                  className={`w-9 h-8 rounded-lg text-xs font-bold border transition-colors ${
+                  title={
+                    isDirty && diff
+                      ? `${presetTitle} — alterado vs. pedal: ${diff.changedLabels.join(', ')}`
+                      : presetTitle
+                  }
+                  className={`relative w-9 h-8 rounded-lg text-xs font-bold border transition-colors ${
                     active
                       ? 'bg-amber-500 text-[#0B0E14] border-amber-400'
                       : 'bg-[#0B0E14] text-[#F1F5F9] border-[#252E3F] hover:border-amber-500/50'
                   }`}
                 >
                   {'ABC'[idx]}
+                  {isDirty && (
+                    <span
+                      aria-label={`Slot ${'ABC'[idx]} com alterações não gravadas`}
+                      className={`absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full border ${
+                        active
+                          ? 'bg-[#0B0E14] border-amber-200'
+                          : 'bg-amber-400 border-[#131822]'
+                      }`}
+                    />
+                  )}
                 </button>
               );
             })}
@@ -318,16 +329,149 @@ export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
             onChange={(e) =>
               onChangePreset((prev) => ({ ...prev, nome: e.target.value.slice(0, 15) }))
             }
-            placeholder="Nome do preset"
+            placeholder={t.presetNamePlaceholder}
             className="w-36 sm:w-44 bg-[#0B0E14] border border-[#252E3F] rounded-lg px-3 py-1.5 text-xs font-medium text-[#F1F5F9] focus:border-amber-500"
           />
+
+          {/* Gerenciador do Banco (Duplicar / Trocar / Diff) */}
+          {(onDuplicateSlot || onSwapSlots) && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setBankMenuOpen((v) => !v)}
+                title={t.bankTitle}
+                className={`h-8 px-2.5 rounded-lg border text-xs font-medium flex items-center gap-1 whitespace-nowrap transition-colors ${
+                  bankMenuOpen
+                    ? 'bg-[#1A212E] border-amber-400 text-amber-200'
+                    : 'bg-[#0B0E14] border-[#252E3F] text-[#CBD5E1] hover:border-amber-500/60'
+                }`}
+              >
+                <ArrowLeftRight className="w-3.5 h-3.5" />
+                <span>{t.bankBtn}</span>
+              </button>
+
+              {bankMenuOpen && (
+                <div className="absolute left-0 top-10 z-40 w-72 bg-[#131822] border border-[#36435B] rounded-xl shadow-2xl p-3 space-y-3 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-[#F1F5F9]">
+                      Gerenciar Slots A / B / C
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setBankMenuOpen(false)}
+                      className="text-[11px] text-[#8E9BAE] hover:text-white"
+                    >
+                      Fechar
+                    </button>
+                  </div>
+
+                  {onDuplicateSlot && (
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] text-[#8E9BAE] flex items-center gap-1">
+                        <Copy className="w-3 h-3" />
+                        <span>Copiar slot {'ABC'[slot]} para:</span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {([0, 1, 2] as const)
+                          .filter((target) => target !== slot)
+                          .map((target) => (
+                            <button
+                              key={target}
+                              type="button"
+                              onClick={() => {
+                                onDuplicateSlot(slot, target);
+                                setBankMenuOpen(false);
+                              }}
+                              className="h-7 rounded-lg bg-[#0B0E14] border border-[#252E3F] hover:border-amber-400 text-[#F1F5F9] font-semibold"
+                            >
+                              {'ABC'[slot]} → {'ABC'[target]}
+                            </button>
+                          ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {onSwapSlots && (
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] text-[#8E9BAE] flex items-center gap-1">
+                        <ArrowLeftRight className="w-3 h-3" />
+                        <span>Trocar posição:</span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {(
+                          [
+                            [0, 1],
+                            [0, 2],
+                            [1, 2],
+                          ] as const
+                        ).map(([a, b]) => (
+                          <button
+                            key={`${a}-${b}`}
+                            type="button"
+                            onClick={() => {
+                              onSwapSlots(a, b);
+                              setBankMenuOpen(false);
+                            }}
+                            className="h-7 rounded-lg bg-[#0B0E14] border border-[#252E3F] hover:border-cyan-400 text-[#CBD5E1] font-mono-tab"
+                          >
+                            {'ABC'[a]} ↔ {'ABC'[b]}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {slotDiffs && (
+                    <div className="pt-2 border-t border-[#252E3F] space-y-1.5">
+                      <div className="text-[11px] text-[#8E9BAE]">
+                        Diferenças vs. último mem 5 do pedal:
+                      </div>
+                      {slotDiffs.map((d) => (
+                        <div
+                          key={d.slot}
+                          className="flex items-center justify-between gap-2 bg-[#0B0E14] border border-[#252E3F] rounded-lg px-2 py-1"
+                        >
+                          <div className="min-w-0 truncate">
+                            <span className="font-bold text-[#F1F5F9] mr-1.5">
+                              {'ABC'[d.slot]}:
+                            </span>
+                            {d.changed ? (
+                              <span className="text-amber-300 font-mono-tab text-[10px]">
+                                {d.changedLabels.join(', ')}
+                              </span>
+                            ) : (
+                              <span className="text-emerald-400 text-[11px]">igual</span>
+                            )}
+                          </div>
+                          {d.changed && onRevertSlotFromPedal && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onRevertSlotFromPedal(d.slot);
+                                setBankMenuOpen(false);
+                              }}
+                              title={`Restaurar slot ${'ABC'[d.slot]} para o estado do pedal`}
+                              className="shrink-0 text-[10px] text-[#CBD5E1] hover:text-amber-300 flex items-center gap-0.5"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              Reverter
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Undo */}
           <button
             type="button"
             onClick={onUndo}
             disabled={!canUndo}
-            title="Desfazer última alteração"
+            title={t.undoTitle}
             className="h-8 px-2.5 rounded-lg bg-[#0B0E14] border border-[#252E3F] text-[#8E9BAE] hover:text-white disabled:opacity-35 flex items-center gap-1 text-xs"
           >
             <Undo2 className="w-3.5 h-3.5" />
@@ -340,12 +484,12 @@ export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
             disabled={!midiConnected || pedalBankBusy}
             title={
               midiConnected
-                ? 'Ler os 3 presets atuais do seu Cube Baby (mem 5) para comparar no Studio'
+                ? 'Refresh: recarregar os 3 presets atuais (A/B/C) do Cube Baby via mem 5'
                 : 'Conecte o pedal via USB-MIDI para ler ao vivo, ou use Importar .json ao lado'
             }
             className="h-8 px-2.5 rounded-lg bg-[#0B0E14] border border-amber-500/50 hover:border-amber-400 disabled:opacity-40 text-amber-300 text-xs font-semibold whitespace-nowrap"
           >
-            {pedalBankBusy ? 'Lendo A/B/C...' : 'Ler Pedal A/B/C'}
+            {pedalBankBusy ? t.readingPedalBtn : t.readPedalBtn}
           </button>
 
           <button
@@ -355,7 +499,7 @@ export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
             className="h-8 px-2.5 rounded-lg bg-[#0B0E14] border border-[#252E3F] hover:border-cyan-400 text-[#CBD5E1] text-xs font-medium flex items-center gap-1 whitespace-nowrap"
           >
             <FolderOpen className="w-3.5 h-3.5" />
-            Importar .json
+            {t.importJsonBtn}
           </button>
           <input
             ref={bankFileInputRef}
@@ -376,7 +520,7 @@ export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
               onClick={onToggleReadOnlyLock}
               title={
                 readOnlyLock
-                  ? 'Clique para liberar escrita segura em RAM (Loopback 0x3000 e Testar/Sync mem 5)'
+                  ? 'Clique para liberar escrita segura (Loopback 0x3000, sincronização ao vivo mem 5 e SAVE no pedal)'
                   : 'Clique para reativar a Trava Somente-Leitura'
               }
               className={`h-8 px-2.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors ${
@@ -386,83 +530,9 @@ export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
               }`}
             >
               {readOnlyLock ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
-              {readOnlyLock ? 'Destravar Pedal' : 'Pedal Liberado'}
+              {readOnlyLock ? t.unlockPedal : t.pedalUnlocked}
             </button>
           )}
-
-          {/* Opcoes ao vivo visiveis apenas no modo LIVE (ocultas no modo PRESET) */}
-          {mode === 'pedal' && (
-            <>
-              <button
-                type="button"
-                onClick={onSendMem5LiveNow}
-                disabled={!midiConnected}
-                title={
-                  !midiConnected
-                    ? 'Conecte o pedal via USB-MIDI primeiro'
-                    : readOnlyLock
-                    ? 'Clique em "Destravar Pedal" ao lado para liberar o envio ao vivo'
-                    : 'Aplica este timbre ao vivo na RAM do pedal (mem 5 · 0x80000000) sem gravar na Flash'
-                }
-                className={`h-8 px-2.5 rounded-lg bg-[#0B0E14] border text-xs font-semibold whitespace-nowrap disabled:opacity-40 ${
-                  readOnlyLock
-                    ? 'border-[#252E3F] text-emerald-300/60 hover:border-amber-500/60'
-                    : 'border-emerald-500/50 hover:border-emerald-400 text-emerald-300'
-                }`}
-              >
-                Testar no Pedal
-              </button>
-
-              <button
-                type="button"
-                onClick={onTogglePedalLiveSync}
-                disabled={!midiConnected}
-                title={
-                  readOnlyLock
-                    ? 'Clique em "Destravar Pedal" ao lado para ativar o Sync Ao Vivo'
-                    : 'Quando ativo, cada giro de knob no Studio envia o ajuste ao vivo para o pedal (mem 5)'
-                }
-                className={`h-8 px-2.5 rounded-lg border text-xs font-semibold whitespace-nowrap transition-colors disabled:opacity-40 ${
-                  pedalLiveSync && midiConnected && !readOnlyLock
-                    ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
-                    : readOnlyLock
-                    ? 'bg-[#0B0E14] border-[#252E3F] text-[#64748B] hover:border-amber-500/60'
-                    : 'bg-[#0B0E14] border-[#252E3F] text-[#CBD5E1] hover:border-emerald-400 hover:text-white'
-                }`}
-              >
-                {pedalLiveSync && !readOnlyLock ? 'Sync Ao Vivo: ON' : 'Sync Ao Vivo'}
-              </button>
-            </>
-          )}
-
-          <button
-            type="button"
-            onClick={() => {
-              if (!midiConnected || readOnlyLock) {
-                onSaveMem5Bank();
-                return;
-              }
-              setConfirmSavePedal((v) => !v);
-            }}
-            disabled={!midiConnected || pedalBankBusy}
-            title={
-              !midiConnected
-                ? 'Conecte o pedal via USB-MIDI primeiro'
-                : readOnlyLock
-                ? 'Clique em "Destravar Pedal" ao lado para liberar a gravação permanente'
-                : 'Gravar os 3 presets (A/B/C) na memória permanente do pedal (mem 5 @0 + conferência)'
-            }
-            className={`h-8 px-2.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-40 ${
-              readOnlyLock
-                ? 'bg-[#0B0E14] border-[#252E3F] text-amber-300/55 hover:border-amber-500/60'
-                : confirmSavePedal
-                ? 'bg-amber-500 border-amber-400 text-[#0B0E14]'
-                : 'bg-amber-500/15 border-amber-500/60 hover:border-amber-400 text-amber-300'
-            }`}
-          >
-            <Save className="w-3.5 h-3.5" />
-            {pedalBankBusy ? 'Gravando...' : 'Gravar A/B/C'}
-          </button>
 
           {midiConnected && (
             <button
@@ -608,45 +678,6 @@ export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
           </button>
         </div>
       </section>
-
-      {confirmSavePedal && midiConnected && !readOnlyLock && (
-        <div className="bg-[#131822] border border-amber-500/70 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div className="space-y-0.5">
-            <div className="font-semibold text-amber-300">
-              Confirmar gravação permanente dos 3 slots (A/B/C · mem 5 @0) no Cube Baby?
-            </div>
-            <div className="text-[#CBD5E1] font-mono-tab text-[11px]">
-              {(['A', 'B', 'C'] as const)
-                .map((letter, idx) => {
-                  const p = presets[idx];
-                  const ampName = AMP_MODELS[p.ampType]?.name ?? `Amp ${p.ampType}`;
-                  return `${letter}: ${p.nome || ampName} (${ampName})`;
-                })
-                .join(' · ')}
-            </div>
-          </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={pedalBankBusy}
-              onClick={() => {
-                setConfirmSavePedal(false);
-                onSaveMem5Bank();
-              }}
-              className="h-8 px-3 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-[#0B0E14] font-bold"
-            >
-              Confirmar Gravação Agora
-            </button>
-            <button
-              type="button"
-              onClick={() => setConfirmSavePedal(false)}
-              className="h-8 px-3 rounded-lg bg-[#0B0E14] border border-[#252E3F] hover:border-[#36435B] text-[#CBD5E1]"
-            >
-              Cancelar
-            </button>
-          </div>
-        </div>
-      )}
 
       {pedalBankMsg && (
         <div className="bg-[#131822] border border-amber-500/40 rounded-xl px-4 py-2 text-xs text-amber-200 flex items-center justify-between gap-2">
@@ -978,11 +1009,42 @@ export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
 
             <button
               type="button"
-              onClick={onSave}
-              className="h-8 px-3.5 rounded-lg bg-[#F1F5F9] hover:bg-white text-[#0B0E14] font-bold text-xs flex items-center gap-1 whitespace-nowrap"
+              disabled={pedalBankBusy}
+              onClick={() => {
+                if (midiConnected && !readOnlyLock && onSaveActiveSlotToPedal) {
+                  onSaveActiveSlotToPedal();
+                } else if (midiConnected && !readOnlyLock && onSaveMem5Bank) {
+                  onSave();
+                  onSaveMem5Bank();
+                } else {
+                  onSave();
+                }
+              }}
+              title={
+                !midiConnected
+                  ? 'Salvar presets localmente no navegador'
+                  : readOnlyLock
+                  ? 'Salvar no navegador (destrave o pedal para gravar este slot na memória permanente)'
+                  : isActiveSlotDirty
+                  ? `Alterações não gravadas no slot ${'ABC'[slot]} — clique para gravar apenas este slot no pedal`
+                  : `Salvar no navegador e gravar apenas o slot ${'ABC'[slot]} no pedal (preserva os outros 2 slots)`
+              }
+              className="h-8 px-3.5 rounded-lg bg-[#F1F5F9] hover:bg-white text-[#0B0E14] font-bold text-xs flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50 transition-colors"
             >
-              {saveStatus ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : null}
-              {saveStatus || 'SAVE'}
+              {saveStatus === 'Salvo' ? (
+                <Check className="w-3.5 h-3.5 text-emerald-700" />
+              ) : saveStatus ? (
+                <AlertTriangle className="w-3.5 h-3.5 text-red-700" />
+              ) : (
+                <Save className="w-3.5 h-3.5" />
+              )}
+              {pedalBankBusy && midiConnected ? t.writingBankBtn : saveStatus || t.saveBtn}
+              {midiConnected && !readOnlyLock && isActiveSlotDirty && !pedalBankBusy && (
+                <span
+                  aria-label={`Slot ${'ABC'[slot]} possui alterações não gravadas no pedal`}
+                  className="w-2 h-2 rounded-full bg-amber-500 shrink-0"
+                />
+              )}
             </button>
 
             <button
@@ -1072,6 +1134,45 @@ export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
                   Abrir análise completa da Situação 10 →
                 </button>
               </div>
+
+              {onChangeLatencyHint && (
+                <div className="pt-3 border-t border-[#252E3F] space-y-2">
+                  <label className="block space-y-1">
+                    <span className="text-xs text-[#8E9BAE]">
+                      Buffer / Latência Web Audio (48 kHz)
+                    </span>
+                    <select
+                      aria-label="Latência Web Audio"
+                      value={latencyHint}
+                      onChange={(e) =>
+                        onChangeLatencyHint(e.target.value as AudioLatencyHint)
+                      }
+                      className="w-full bg-[#0B0E14] border border-[#252E3F] rounded-lg px-3 py-2 text-xs text-[#F1F5F9]"
+                    >
+                      <option value="interactive">Mínima (interactive · tocar ao vivo)</option>
+                      <option value="balanced">Equilibrada (balanced · menos estalos)</option>
+                      <option value="playback">Estável (playback · maior folga)</option>
+                    </select>
+                  </label>
+
+                  <div className="text-[11px] font-mono-tab text-[#8E9BAE] bg-[#0B0E14] border border-[#252E3F] rounded-lg px-2.5 py-2 space-y-0.5">
+                    <div className="text-[#CBD5E1]">
+                      Saída: monitor/fone padrão do sistema ·{' '}
+                      {Math.round((audioDiagnostics?.sampleRate ?? 48000) / 1000)} kHz
+                    </div>
+                    <div>
+                      Latência base:{' '}
+                      {audioDiagnostics?.baseLatencyMs != null
+                        ? `${audioDiagnostics.baseLatencyMs.toFixed(1)} ms`
+                        : '--'}
+                      {' · '}saída:{' '}
+                      {audioDiagnostics?.outputLatencyMs != null
+                        ? `${audioDiagnostics.outputLatencyMs.toFixed(1)} ms`
+                        : '--'}
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="lg:col-span-8 flex flex-col justify-between gap-6">
@@ -1504,12 +1605,18 @@ export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
                   </span>
                   <Knob
                     label="Gain"
-                    value={activePreset.ampGain}
+                    value={Math.round((activePreset.ampGain / 100) * 7)}
                     min={0}
-                    max={100}
-                    defaultValue={75}
-                    formatValue={(v) => `${v}%`}
-                    onChange={(v) => onChangePreset((p) => ({ ...p, ampGain: v }))}
+                    max={7}
+                    step={1}
+                    defaultValue={2}
+                    formatValue={(v) => `${v}/7`}
+                    onChange={(stepVal) =>
+                      onChangePreset((p) => ({
+                        ...p,
+                        ampGain: Math.round((stepVal / 7) * 100),
+                      }))
+                    }
                     accent="amber"
                   />
                 </div>
@@ -1661,6 +1768,23 @@ export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
               {irUploadMsg && (
                 <div className="text-xs text-cyan-300 bg-[#0B0E14] border border-[#252E3F] rounded-lg px-3 py-2">
                   {irUploadMsg}
+                </div>
+              )}
+
+              {activeIrObj?.isCustomWav && onResetIrSlot && (
+                <div className="flex items-center justify-between gap-2 bg-[#0B0E14] border border-emerald-500/35 rounded-lg px-3 py-2 text-[11px]">
+                  <span className="text-emerald-300">IR salvo neste navegador</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onResetIrSlot(activeIrObj.slot);
+                      setIrUploadMsg(`Slot ${activeIrObj.slot} restaurado para o IR de fábrica.`);
+                    }}
+                    className="text-[#CBD5E1] hover:text-amber-300 flex items-center gap-1 font-medium"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    Restaurar fábrica
+                  </button>
                 </div>
               )}
 
@@ -1886,12 +2010,21 @@ export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
                   <>
                     <Knob
                       label="Rate"
-                      value={activePreset.modRate}
+                      value={Math.max(
+                        0,
+                        Math.min(6, Math.round(((activePreset.modRate - 20) / 65) * 6))
+                      )}
                       min={0}
-                      max={100}
-                      defaultValue={35}
-                      formatValue={(v) => `${v}%`}
-                      onChange={(v) => onChangePreset((p) => ({ ...p, modRate: v }))}
+                      max={6}
+                      step={1}
+                      defaultValue={2}
+                      formatValue={(v) => `${v}/6`}
+                      onChange={(stepVal) =>
+                        onChangePreset((p) => ({
+                          ...p,
+                          modRate: Math.round(20 + (stepVal / 6) * 65),
+                        }))
+                      }
                       accent="cyan"
                     />
                     <Knob
@@ -2114,7 +2247,13 @@ export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
                   max={100}
                   defaultValue={25}
                   formatValue={(v) => `${v}%`}
-                  onChange={(v) => onChangePreset((p) => ({ ...p, dlyMix: v }))}
+                  onChange={(v) =>
+                    onChangePreset((p) => ({
+                      ...p,
+                      dlyMix: v,
+                      ativos: v > 0 && p.dlyMix <= 0 ? p.ativos | 8 : p.ativos,
+                    }))
+                  }
                   accent="emerald"
                 />
                 <Knob
@@ -2229,12 +2368,20 @@ export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
                 />
                 <Knob
                   label="Mix"
-                  value={activePreset.revMix}
+                  value={Math.round((activePreset.revMix / 100) * 9)}
                   min={0}
-                  max={100}
-                  defaultValue={30}
-                  formatValue={(v) => `${v}%`}
-                  onChange={(v) => onChangePreset((p) => ({ ...p, revMix: v }))}
+                  max={9}
+                  step={1}
+                  defaultValue={3}
+                  formatValue={(v) => (v === 0 ? 'OFF (0/9)' : `${v}/9`)}
+                  onChange={(stepVal) => {
+                    const nextMix = Math.round((stepVal / 9) * 100);
+                    onChangePreset((p) => ({
+                      ...p,
+                      revMix: nextMix,
+                      ativos: stepVal > 0 ? p.ativos | 16 : p.ativos & ~16,
+                    }));
+                  }}
                   accent="violet"
                 />
                 <Knob

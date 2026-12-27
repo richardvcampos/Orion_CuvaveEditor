@@ -15,6 +15,12 @@ import {
   Upload,
   XCircle,
 } from 'lucide-react';
+import { GITHUB_HARDWARE_REPORT_URL } from '../config/site';
+import {
+  HARDWARE_VARIANTS,
+  formatChipIdHex,
+  getHardwareProfile,
+} from '../core/hardwareRegistry';
 import {
   CB2_CTRL,
   ESTADO,
@@ -91,7 +97,6 @@ interface MidiSysExViewProps {
   presets: [Cb2Preset, Cb2Preset, Cb2Preset];
   orion: OrionExtension;
   slot: 0 | 1 | 2;
-  mode: 'preset' | 'pedal';
   masterGlobal: number;
   saidaMono: boolean;
   logs: MidiLogEntry[];
@@ -117,12 +122,9 @@ interface MidiSysExViewProps {
   deviceInfo: DeviceInfo20 | null;
   usbLoopback: boolean | null;
   usbLoopbackBusy: boolean;
-  pedalLiveSync: boolean;
-  onTogglePedalLiveSync: () => void;
   onReadDeviceInfo: () => void;
   onReadUsbLoopback: () => void;
   onToggleUsbLoopback: () => void;
-  onSendMem5LiveNow: () => void;
   onSaveMem5Bank: () => void;
   onReadPedalBankMem5: () => void;
   pedalBankBusy: boolean;
@@ -146,7 +148,6 @@ export const MidiSysExView: React.FC<MidiSysExViewProps> = ({
   presets,
   orion,
   slot,
-  mode,
   masterGlobal,
   saidaMono,
   logs,
@@ -167,12 +168,9 @@ export const MidiSysExView: React.FC<MidiSysExViewProps> = ({
   deviceInfo,
   usbLoopback,
   usbLoopbackBusy,
-  pedalLiveSync,
-  onTogglePedalLiveSync,
   onReadDeviceInfo,
   onReadUsbLoopback,
   onToggleUsbLoopback,
-  onSendMem5LiveNow,
   onSaveMem5Bank,
   onReadPedalBankMem5,
   pedalBankBusy,
@@ -300,7 +298,7 @@ export const MidiSysExView: React.FC<MidiSysExViewProps> = ({
             }`}
           >
             {readOnlyLock ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
-            {readOnlyLock ? 'Trava Somente-Leitura: ATIVA' : 'Escrita em RAM Autorizada (LIVE/BANCO)'}
+            {readOnlyLock ? 'Trava Somente-Leitura: ATIVA' : 'Escrita Autorizada (RAM / mem 5)'}
           </button>
 
           <button
@@ -694,12 +692,28 @@ export const MidiSysExView: React.FC<MidiSysExViewProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="font-display text-sm font-bold text-[#F1F5F9]">
-                  Pedal Original: USB Loopback &amp; Edição Ao Vivo (mem 5)
+                  Pedal Original: USB Loopback &amp; Presets (mem 5)
                 </h3>
                 <p className="text-[11px] text-[#8E9BAE]">
-                  {deviceInfo
-                    ? `${deviceInfo.chipName} (0x${deviceInfo.chipId.toString(16).toUpperCase()}) · IR Base 0x${deviceInfo.irBase.toString(16).toUpperCase()} · Bloco ${deviceInfo.blockSize} B`
-                    : 'Conecte e leia 0x2100 para identificar o modelo do chip e a área de IRs.'}
+                  {deviceInfo ? (
+                    <>
+                      {deviceInfo.chipName} ({formatChipIdHex(deviceInfo.chipId)}) · IR Base 0x
+                      {deviceInfo.irBase.toString(16).toUpperCase()} · Bloco {deviceInfo.blockSize} B ·{' '}
+                      <span
+                        className={
+                          getHardwareProfile(deviceInfo.chipId).status === 'verified'
+                            ? 'text-emerald-400 font-semibold'
+                            : 'text-amber-300 font-semibold'
+                        }
+                      >
+                        {getHardwareProfile(deviceInfo.chipId).status === 'verified'
+                          ? 'Verificado (leitura/escrita)'
+                          : 'Não verificado (somente-leitura)'}
+                      </span>
+                    </>
+                  ) : (
+                    'Conecte e leia 0x2100 para identificar o modelo do chip e a área de IRs.'
+                  )}
                 </p>
               </div>
               {readOnlyLock && (
@@ -750,14 +764,14 @@ export const MidiSysExView: React.FC<MidiSysExViewProps> = ({
               </div>
             </div>
 
-            {/* 16 bytes mem 5 ao vivo */}
+            {/* 16 bytes mem 5 */}
             <div className="space-y-2">
               <div className="flex items-center justify-between text-xs">
                 <span className="text-[#CBD5E1] font-medium">
                   Quadro de Fábrica 16 B · Slot {'ABC'[slot]} (<span className="font-mono-tab text-emerald-300">mem 5 + 0x80000000</span>)
                 </span>
                 <span className="font-mono-tab text-[10px] text-[#8E9BAE]">
-                  Não grava na Flash — aplica só em RAM
+                  Sincronizado ao editar com pedal destravado
                 </span>
               </div>
 
@@ -775,46 +789,75 @@ export const MidiSysExView: React.FC<MidiSysExViewProps> = ({
                 ))}
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs pt-1">
-                <button
-                  type="button"
-                  disabled={!midiConnected || readOnlyLock}
-                  onClick={onSendMem5LiveNow}
-                  className="p-2.5 rounded-lg bg-[#0B0E14] border border-emerald-500/50 hover:border-emerald-400 disabled:opacity-40 flex items-center justify-between"
-                >
-                  <span className="font-semibold text-emerald-300">
-                    Testar Slot {'ABC'[slot]} Ao Vivo (mem 5)
-                  </span>
-                  <Send className="w-3.5 h-3.5 text-emerald-400" />
-                </button>
-
-                <button
-                  type="button"
-                  disabled={!midiConnected || readOnlyLock}
-                  onClick={onTogglePedalLiveSync}
-                  className={`p-2.5 rounded-lg border flex items-center justify-between ${
-                    pedalLiveSync && !readOnlyLock
-                      ? 'bg-emerald-500/15 border-emerald-400 text-emerald-200'
-                      : 'bg-[#0B0E14] border-[#252E3F] hover:border-cyan-400 text-[#F1F5F9]'
-                  } disabled:opacity-40`}
-                >
-                  <span className="font-semibold">
-                    {pedalLiveSync ? 'Sync Automático: LIGADO' : 'Sync Automático ao Girar Knobs'}
-                  </span>
-                  <Radio className="w-3.5 h-3.5 text-cyan-300" />
-                </button>
-
+              <div className="text-xs pt-1">
                 <button
                   type="button"
                   disabled={!midiConnected || readOnlyLock || pedalBankBusy}
                   onClick={onSaveMem5Bank}
-                  className="p-2.5 rounded-lg bg-[#0B0E14] border border-amber-500/50 hover:border-amber-400 disabled:opacity-40 flex items-center justify-between sm:col-span-2"
+                  className="w-full p-2.5 rounded-lg bg-[#0B0E14] border border-amber-500/50 hover:border-amber-400 disabled:opacity-40 flex items-center justify-between"
                 >
                   <span className="font-semibold text-amber-300">
                     Salvar 3 Presets (A/B/C) na Memória Permanente do Pedal (mem 5 @0 + conferência)
                   </span>
                   <Send className="w-3.5 h-3.5 text-amber-400" />
                 </button>
+              </div>
+            </div>
+
+            {/* Registro de Variantes de Hardware */}
+            <div className="pt-3 border-t border-[#252E3F] space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-[#F1F5F9]">
+                  Registro de Variantes (bloqueio automático por modelo)
+                </span>
+                <a
+                  href={GITHUB_HARDWARE_REPORT_URL}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-[11px] text-cyan-300 hover:underline"
+                >
+                  Enviar relatório [HARDWARE] →
+                </a>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                {HARDWARE_VARIANTS.map((variant) => {
+                  const isCurrent = deviceInfo?.chipId === variant.chipId;
+                  return (
+                    <div
+                      key={variant.chipId}
+                      className={`rounded-lg border px-2.5 py-2 text-[11px] ${
+                        isCurrent
+                          ? 'bg-[#1A212E] border-cyan-400/70'
+                          : 'bg-[#0B0E14] border-[#252E3F]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-[#F1F5F9] truncate">
+                          {variant.name}
+                        </span>
+                        <span className="font-mono-tab text-[10px] text-[#8E9BAE] shrink-0">
+                          {formatChipIdHex(variant.chipId)}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 flex items-center justify-between gap-2">
+                        <span
+                          className={
+                            variant.status === 'verified'
+                              ? 'text-emerald-400 font-medium'
+                              : 'text-amber-300/90'
+                          }
+                        >
+                          {variant.status === 'verified'
+                            ? 'Verificado · Escrita liberada'
+                            : 'Somente-leitura · Aguarda teste'}
+                        </span>
+                        <span className="font-mono-tab text-[10px] text-[#64748B]">
+                          {variant.blockSize} B
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             </div>
           </section>
@@ -915,7 +958,7 @@ export const MidiSysExView: React.FC<MidiSysExViewProps> = ({
           <section className="bg-[#131822] border border-[#252E3F] rounded-xl p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="font-display text-sm font-bold text-[#F1F5F9]">
-                Contrato Binário 64 Bytes ({mode === 'preset' ? `Banco ${'ABC'[slot]}` : 'LIVE'})
+                Contrato Binário 64 Bytes (Banco {'ABC'[slot]})
               </h3>
               <span
                 className={`text-[11px] font-mono-tab ${

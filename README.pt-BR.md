@@ -6,7 +6,7 @@
 >
 > **Aviso de Segurança em Hardware:** Faça sempre um backup completo (Flash/Dados) antes de gravar presets no seu pedal físico. Opcodes destrutivos de apagamento de Flash (`0x21`, `0x24`) são bloqueados na camada de protocolo, e apenas escritas verificadas do banco `mem 5` e alternância de USB Loopback estão habilitadas — **mas o uso desta versão Alpha em hardware físico é por sua conta e risco.**
 
-[🇺🇸 Read in English](README.md) · [Protocolo SysEx (Alpha)](docs/PROTOCOL.md) · [Arquitetura](docs/ARCHITECTURE.md) · [Changelog](CHANGELOG.md) · [Segurança](SECURITY.md)
+[🇺🇸 Read in English](README.md) · [Status & Roadmap](docs/ROADMAP.md) · [Protocolo SysEx (Alpha)](docs/PROTOCOL.md) · [Arquitetura](docs/ARCHITECTURE.md) · [Changelog](CHANGELOG.md) · [Segurança](SECURITY.md)
 
 ---
 
