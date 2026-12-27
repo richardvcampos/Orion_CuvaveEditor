@@ -1,6 +1,7 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  CheckCircle2,
   Cpu,
   Download,
   HardDriveDownload,
@@ -21,6 +22,14 @@ import {
   formatChipIdHex,
   getHardwareProfile,
 } from '../core/hardwareRegistry';
+import {
+  analyzeIrFlashBinary,
+  buildIrFlashWritePlan,
+  buildP3ReadinessStatus,
+  normalizeIrTapsForFlash,
+  type IrFlashBinaryValidationReport,
+  type IrFlashInspectionReport,
+} from '../core/irFlashPrep';
 import {
   CB2_CTRL,
   ESTADO,
@@ -44,6 +53,7 @@ import {
   estadoReadRequest,
   formatHex,
   identityRequest,
+  irFlashEraseSectorRequest,
   masterRamReadRequest,
   masterRamWriteRequest,
   parseBankImportJson,
@@ -53,7 +63,14 @@ import {
   usbLoopbackReadRequest,
   type VariantProbeReport,
 } from '../core/protocol';
-import type { Cb2Header, Cb2Meter, Cb2Preset, DeviceInfo20, OrionExtension } from '../types/cubebaby';
+import type {
+  Cb2Header,
+  Cb2Meter,
+  Cb2Preset,
+  CustomIrSlot,
+  DeviceInfo20,
+  OrionExtension,
+} from '../types/cubebaby';
 
 export interface MidiLogEntry {
   id: number;
@@ -65,7 +82,7 @@ export interface MidiLogEntry {
 
 export interface FlashBackupState {
   active: boolean;
-  kind: 'probe' | 'data' | 'full' | null;
+  kind: 'probe' | 'data' | 'full' | 'ir_prep' | null;
   phase: string;
   bytesDone: number;
   bytesTotal: number;
@@ -129,6 +146,16 @@ interface MidiSysExViewProps {
   onReadPedalBankMem5: () => void;
   pedalBankBusy: boolean;
   pedalBankMsg: string;
+  irFlashReport?: IrFlashInspectionReport | null;
+  irFlashBinaryReport?: IrFlashBinaryValidationReport | null;
+  irFlashBusy?: boolean;
+  onInspectIrFlash?: () => void;
+  onExportIrFlashDump?: () => void;
+  irSlots?: CustomIrSlot[];
+  irWriteStatus?: { slot: number; ok: boolean; message: string } | null;
+  lastIrSlotBackup?: { slot: number; crc16Hex: string; savedAt: string } | null;
+  onWriteIrFlashSlot?: (slotNum: number, record2056: Uint8Array, sourceLabel: string) => void;
+  onRestoreIrSlotBackup?: () => void;
 }
 
 export const MidiSysExView: React.FC<MidiSysExViewProps> = ({
@@ -175,12 +202,41 @@ export const MidiSysExView: React.FC<MidiSysExViewProps> = ({
   onReadPedalBankMem5,
   pedalBankBusy,
   pedalBankMsg,
+  irFlashReport = null,
+  irFlashBinaryReport = null,
+  irFlashBusy = false,
+  onInspectIrFlash,
+  onExportIrFlashDump,
+  irSlots = [],
+  irWriteStatus = null,
+  lastIrSlotBackup = null,
+  onWriteIrFlashSlot,
+  onRestoreIrSlotBackup,
 }) => {
   const [codecInput, setCodecInput] = useState('00 59 11 00 00 00 FF');
   const [customReadHex, setCustomReadHex] = useState('0x80BE00');
   const [customReadLen, setCustomReadLen] = useState(32);
   const [importMsg, setImportMsg] = useState('');
+  const [localIrBinReport, setLocalIrBinReport] =
+    useState<IrFlashBinaryValidationReport | null>(null);
+  const [localIrBinName, setLocalIrBinName] = useState('');
+  const [localIrBinErr, setLocalIrBinErr] = useState('');
+  const [irTargetSlot, setIrTargetSlot] = useState<number>(8);
+  const [irSourceSlot, setIrSourceSlot] = useState<number>(8);
+  const [irHeaderGain, setIrHeaderGain] = useState<number>(0.7);
+  const [irWriteAckChecked, setIrWriteAckChecked] = useState(false);
+  const [irDryRunInfo, setIrDryRunInfo] = useState<{
+    slot: number;
+    eraseHex: string;
+    chunkCount: number;
+    peakAfter: number;
+    rmsAfter: number;
+    crc16Hex: string;
+    sourceLabel: string;
+  } | null>(null);
+  const [irDryRunErr, setIrDryRunErr] = useState('');
   const bankImportRef = useRef<HTMLInputElement | null>(null);
+  const irBinInputRef = useRef<HTMLInputElement | null>(null);
 
   const liveBytes64 = useMemo(() => encodeCb2Preset(activePreset), [activePreset]);
   const factoryBytes16 = useMemo(() => encodeFactory16Preset(activePreset), [activePreset]);
@@ -532,6 +588,537 @@ export const MidiSysExView: React.FC<MidiSysExViewProps> = ({
           </div>
         )}
       </section>
+
+      {/* PREPARAÇÃO FASE P3 — MAPA DE IR NA FLASH (0x69000..0x70FFF) */}
+      {(() => {
+        const p3Status = buildP3ReadinessStatus({
+          deviceInfo,
+          irReport: irFlashReport,
+          hasVerifiedBackup: !!flashBackup.lastBackup,
+          hasRecoveryProcedure: deviceInfo?.chipId === 0x4f06,
+          ownerAuthorized: true,
+        });
+        const hardwareReadyForIrWrite =
+          deviceInfo?.chipId === 0x4f06 && deviceInfo.irBase === 0x69000;
+        const hasSessionBackup = !!flashBackup.lastBackup || !!irFlashReport;
+        const selectedSource = irSlots.find((s) => s.slot === irSourceSlot) ?? irSlots[0] ?? null;
+        return (
+          <section className="bg-[#131822] border border-[#252E3F] rounded-xl p-4 space-y-3.5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-amber-300" />
+                  <h3 className="font-display text-base font-bold text-[#F1F5F9]">
+                    Fase P3 · Mapa &amp; Gravação Controlada de IR (0x69000..0x70FFF)
+                  </h3>
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 font-mono-tab text-[10px] font-bold text-amber-300">
+                    <Lock className="w-3 h-3" />
+                    0x21: 1 slot (0x4F06) · 0x24: BLOQUEADA
+                  </span>
+                </div>
+                <p className="text-xs text-[#8E9BAE]">
+                  Inspeção exclusivamente somente-leitura (<span className="font-mono-tab text-[#CBD5E1]">0x23</span>) dos
+                  8 setores de 4 KB para validar cabeçalhos, cauda após{' '}
+                  <span className="font-mono-tab text-[#CBD5E1]">2.056 B</span> e CRC-16 antes de qualquer futura
+                  liberação de escrita.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!midiConnected || flashBackup.active || irFlashBusy || !onInspectIrFlash}
+                  onClick={onInspectIrFlash}
+                  className="h-9 px-3.5 rounded-lg bg-[#0B0E14] border border-cyan-500/50 hover:border-cyan-400 disabled:opacity-40 text-xs font-semibold text-cyan-200 flex items-center gap-1.5"
+                >
+                  <Cpu className="w-3.5 h-3.5" />
+                  {irFlashBusy ? 'Lendo 32 KB...' : 'Inspecionar 8 Setores de IR (32 KB)'}
+                </button>
+
+                {irFlashReport && onExportIrFlashDump && (
+                  <button
+                    type="button"
+                    onClick={onExportIrFlashDump}
+                    className="h-9 px-3.5 rounded-lg bg-[#0B0E14] border border-amber-500/50 hover:border-amber-400 text-xs font-semibold text-amber-200 flex items-center gap-1.5"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Exportar Dump IR + Manifesto
+                  </button>
+                )}
+
+                <input
+                  ref={irBinInputRef}
+                  type="file"
+                  accept=".bin,application/octet-stream"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    if (!file) return;
+                    setLocalIrBinErr('');
+                    try {
+                      const bytes = new Uint8Array(await file.arrayBuffer());
+                      const rep = analyzeIrFlashBinary(bytes);
+                      setLocalIrBinReport(rep);
+                      setLocalIrBinName(file.name);
+                    } catch (err) {
+                      setLocalIrBinReport(null);
+                      setLocalIrBinName('');
+                      setLocalIrBinErr(
+                        err instanceof Error ? err.message : 'Falha ao validar arquivo .bin'
+                      );
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => irBinInputRef.current?.click()}
+                  className="h-9 px-3.5 rounded-lg bg-[#0B0E14] border border-[#36435B] hover:border-emerald-400 text-xs font-semibold text-emerald-200 flex items-center gap-1.5"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  Validar .bin IR (offline)
+                </button>
+              </div>
+            </div>
+
+            {/* Checklist dos 4 portões de segurança */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+              {p3Status.gates.map((gate) => {
+                const isDone = gate.status === 'done';
+                const isBlocked = gate.status === 'blocked';
+                return (
+                  <div
+                    key={gate.id}
+                    className={`rounded-lg border p-2.5 text-xs space-y-1 ${
+                      isDone
+                        ? 'border-emerald-500/40 bg-emerald-500/[0.06]'
+                        : isBlocked
+                        ? 'border-red-500/35 bg-red-500/[0.05]'
+                        : 'border-amber-500/35 bg-amber-500/[0.05]'
+                    }`}
+                  >
+                    <div className="flex items-center gap-1.5 font-semibold">
+                      {isDone ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      ) : isBlocked ? (
+                        <Lock className="w-3.5 h-3.5 text-red-400 shrink-0" />
+                      ) : (
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      )}
+                      <span
+                        className={
+                          isDone ? 'text-emerald-200' : isBlocked ? 'text-red-200' : 'text-amber-200'
+                        }
+                      >
+                        {gate.label}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[#94A3B8] leading-snug">{gate.detail}</p>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Alertas da inspeção */}
+            {irFlashReport && irFlashReport.warnings.length > 0 && (
+              <div className="rounded-lg border border-amber-500/45 bg-amber-500/10 px-3 py-2 space-y-1">
+                {irFlashReport.warnings.map((warn, idx) => (
+                  <div key={idx} className="text-xs text-amber-200 flex items-start gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                    <span>{warn}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Tabela dos 8 setores de IR */}
+            {irFlashReport && (
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-tab text-[#94A3B8]">
+                  <span>
+                    Faixa: {irFlashReport.baseAddrHex}..{irFlashReport.endAddrHex} (
+                    {irFlashReport.totalBytes.toLocaleString('pt-BR')} B) · Chip:{' '}
+                    {irFlashReport.chipIdHex ?? 'não lido (0x2100)'}
+                  </span>
+                  <span>
+                    CRC-16 total: <strong className="text-cyan-300">{irFlashReport.crc16Hex}</strong> ·{' '}
+                    {irFlashReport.populatedCount} ocupados / {irFlashReport.blankCount} vazios /{' '}
+                    {irFlashReport.unexpectedTailCount} cauda inesperada
+                  </span>
+                </div>
+
+                <div className="overflow-x-auto rounded-lg border border-[#252E3F] bg-[#0B0E14]">
+                  <table className="w-full text-left font-mono-tab text-[11px]">
+                    <thead className="border-b border-[#252E3F] bg-[#131822]/80 text-[#8E9BAE]">
+                      <tr>
+                        <th className="px-2.5 py-2 font-semibold">Slot</th>
+                        <th className="px-2.5 py-2 font-semibold">Endereço</th>
+                        <th className="px-2.5 py-2 font-semibold">Status</th>
+                        <th className="px-2.5 py-2 font-semibold">Cabeçalho (8 B)</th>
+                        <th className="px-2.5 py-2 font-semibold">Cauda (2056..4095)</th>
+                        <th className="px-2.5 py-2 font-semibold text-right">CRC-16</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#1A212E]">
+                      {irFlashReport.slots.map((row) => {
+                        const startHex = `0x${row.startAddr.toString(16).toUpperCase().padStart(5, '0')}`;
+                        const endHex = `0x${row.endAddr.toString(16).toUpperCase().padStart(5, '0')}`;
+                        const statusLabel =
+                          row.status === 'populated'
+                            ? 'ocupado'
+                            : row.status === 'blank'
+                            ? 'vazio'
+                            : 'cauda inesperada';
+                        const statusCls =
+                          row.status === 'populated'
+                            ? 'text-emerald-300'
+                            : row.status === 'blank'
+                            ? 'text-[#8E9BAE]'
+                            : 'text-amber-300 font-bold';
+                        return (
+                          <tr key={row.slot} className="hover:bg-[#131822]/60">
+                            <td className="px-2.5 py-1.5 text-[#F1F5F9]">IR {row.slot}</td>
+                            <td className="px-2.5 py-1.5 text-cyan-300">
+                              {startHex}–{endHex}
+                            </td>
+                            <td className={`px-2.5 py-1.5 ${statusCls}`}>{statusLabel}</td>
+                            <td className="px-2.5 py-1.5 text-[#CBD5E1] whitespace-nowrap">
+                              {row.headerHex}
+                            </td>
+                            <td
+                              className={`px-2.5 py-1.5 ${
+                                row.tailNonBlankBytes > 0 ? 'text-amber-300' : 'text-emerald-300/80'
+                              }`}
+                            >
+                              {row.tailNonBlankBytes === 0
+                                ? 'livre (0 B)'
+                                : `${row.tailNonBlankBytes} B ocupados`}
+                            </td>
+                            <td className="px-2.5 py-1.5 text-right text-[#CBD5E1]">
+                              {row.crc16Hex}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {/* Validação offline do payload 512 float32 LE */}
+            {localIrBinErr && (
+              <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+                {localIrBinErr}
+              </div>
+            )}
+
+            {(() => {
+              const activeBin = localIrBinReport ?? irFlashBinaryReport;
+              if (!activeBin) return null;
+              return (
+                <div className="space-y-2 pt-2 border-t border-[#252E3F]">
+                  <div
+                    className={`rounded-lg border px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2 ${
+                      activeBin.allSlotsValidFormat
+                        ? 'border-emerald-500/40 bg-emerald-500/[0.06] text-emerald-200'
+                        : 'border-amber-500/45 bg-amber-500/10 text-amber-200'
+                    }`}
+                  >
+                    <span>
+                      <strong>Validação 512 float32 LE:</strong> {activeBin.summary}
+                    </span>
+                    <span className="font-mono-tab text-[10px] text-[#CBD5E1]">
+                      {localIrBinReport ? localIrBinName : 'leitura ao vivo 0x23'} · CRC-16{' '}
+                      {activeBin.crc16Hex}
+                    </span>
+                  </div>
+
+                  <div className="overflow-x-auto rounded-lg border border-[#252E3F] bg-[#0B0E14]">
+                    <table className="w-full text-left font-mono-tab text-[11px]">
+                      <thead className="border-b border-[#252E3F] bg-[#131822]/80 text-[#8E9BAE]">
+                        <tr>
+                          <th className="px-2.5 py-2 font-semibold">Slot</th>
+                          <th className="px-2.5 py-2 font-semibold">Flag</th>
+                          <th className="px-2.5 py-2 font-semibold">Ganho (f32)</th>
+                          <th className="px-2.5 py-2 font-semibold">Pico |x|</th>
+                          <th className="px-2.5 py-2 font-semibold">RMS</th>
+                          <th className="px-2.5 py-2 font-semibold">Taps ≠ 0</th>
+                          <th className="px-2.5 py-2 font-semibold">Round-trip</th>
+                          <th className="px-2.5 py-2 font-semibold">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#1A212E]">
+                        {activeBin.slots.map((row) => (
+                          <tr key={row.slot} className="hover:bg-[#131822]/60">
+                            <td className="px-2.5 py-1.5 text-[#F1F5F9]">IR {row.slot}</td>
+                            <td
+                              className={`px-2.5 py-1.5 ${
+                                row.flag === 1 ? 'text-emerald-300' : 'text-amber-300 font-bold'
+                              }`}
+                            >
+                              {row.flag}
+                            </td>
+                            <td className="px-2.5 py-1.5 text-cyan-300">{row.gain.toFixed(4)}</td>
+                            <td className="px-2.5 py-1.5 text-[#CBD5E1]">{row.peakAbs.toFixed(4)}</td>
+                            <td className="px-2.5 py-1.5 text-[#CBD5E1]">{row.rms.toFixed(4)}</td>
+                            <td className="px-2.5 py-1.5 text-[#CBD5E1]">{row.nonzeroTaps}/512</td>
+                            <td
+                              className={`px-2.5 py-1.5 ${
+                                row.roundTripExact ? 'text-emerald-300' : 'text-red-300 font-bold'
+                              }`}
+                            >
+                              {row.roundTripExact ? 'exato' : 'divergiu'}
+                            </td>
+                            <td
+                              className={`px-2.5 py-1.5 ${
+                                row.formatOk ? 'text-emerald-300' : 'text-amber-300'
+                              }`}
+                            >
+                              {row.formatOk ? 'OK' : row.issues.join(' · ')}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* Gravação controlada de 1 único slot de IR (Portão 4 autorizado em 0x4F06) */}
+            {onWriteIrFlashSlot && irSlots.length > 0 && (
+              <div className="rounded-lg border border-amber-500/40 bg-[#0B0E14] p-3.5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <div className="text-xs font-bold text-amber-200">
+                      Gravar 1 Slot de IR no Pedal (Portão 4 · Somente 0x4F06)
+                    </div>
+                    <p className="text-[11px] text-[#8E9BAE]">
+                      Fluxo seguro: 1) backup automático de 4 KB (.bin), 2) erase{' '}
+                      <span className="font-mono-tab text-[#CBD5E1]">0x21</span> de 1 setor, 3) escrita{' '}
+                      <span className="font-mono-tab text-[#CBD5E1]">0x22</span> (33 × 64 B), 4) readback{' '}
+                      <span className="font-mono-tab text-[#CBD5E1]">0x23</span> byte a byte.
+                    </p>
+                  </div>
+                  {lastIrSlotBackup && onRestoreIrSlotBackup && (
+                    <button
+                      type="button"
+                      disabled={!midiConnected || readOnlyLock || flashBackup.active || irFlashBusy}
+                      onClick={onRestoreIrSlotBackup}
+                      className="h-8 px-3 rounded-lg bg-cyan-500/15 border border-cyan-500/50 hover:border-cyan-400 disabled:opacity-40 text-[11px] font-semibold text-cyan-200"
+                    >
+                      Restaurar Backup IR {lastIrSlotBackup.slot} ({lastIrSlotBackup.crc16Hex})
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-[#94A3B8]">Destino no pedal (1 setor)</span>
+                    <select
+                      value={irTargetSlot}
+                      onChange={(e) => {
+                        setIrTargetSlot(Number(e.target.value));
+                        setIrDryRunInfo(null);
+                      }}
+                      className="w-full h-9 px-2.5 rounded-lg bg-[#131822] border border-[#252E3F] text-[#F1F5F9] font-mono-tab text-xs"
+                    >
+                      {[8, 7, 6, 5, 4, 3, 2, 1].map((n) => {
+                        const addrHex = (0x69000 + (n - 1) * 0x1000).toString(16).toUpperCase();
+                        return (
+                          <option key={n} value={n}>
+                            IR {n} (0x{addrHex}){n === 8 ? ' · recomendado' : ''}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </label>
+
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-[#94A3B8]">Origem (IR carregado no Studio)</span>
+                    <select
+                      value={selectedSource?.slot ?? 1}
+                      onChange={(e) => {
+                        setIrSourceSlot(Number(e.target.value));
+                        setIrDryRunInfo(null);
+                      }}
+                      className="w-full h-9 px-2.5 rounded-lg bg-[#131822] border border-[#252E3F] text-[#F1F5F9] text-xs"
+                    >
+                      {irSlots.map((s) => (
+                        <option key={s.slot} value={s.slot}>
+                          Slot {s.slot}: {s.name}
+                          {s.isCustomWav ? ' [.wav]' : ' [fábrica]'}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-[#94A3B8]">
+                      Ganho no cabeçalho (float32 · padrão 0.70)
+                    </span>
+                    <input
+                      type="number"
+                      min={0.1}
+                      max={1.5}
+                      step={0.01}
+                      value={irHeaderGain}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v)) {
+                          setIrHeaderGain(Math.max(0.1, Math.min(1.5, v)));
+                          setIrDryRunInfo(null);
+                        }
+                      }}
+                      className="w-full h-9 px-2.5 rounded-lg bg-[#131822] border border-[#252E3F] text-[#F1F5F9] font-mono-tab text-xs"
+                    />
+                  </label>
+                </div>
+
+                <label className="flex items-start gap-2 text-[11px] text-amber-200 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={irWriteAckChecked}
+                    onChange={(e) => setIrWriteAckChecked(e.target.checked)}
+                    className="mt-0.5 accent-amber-400"
+                  />
+                  <span>
+                    Confirmo que tenho backup salvo fora do navegador e autorizo apagar e regravar{' '}
+                    <strong>apenas 1 setor de 4 KB</strong> (
+                    <span className="font-mono-tab">0x21 + 0x22</span>) no slot selecionado do{' '}
+                    <span className="font-mono-tab">0x4F06</span> (recuperação Modo C:{' '}
+                    <span className="font-mono-tab">301a:2800</span>).
+                  </span>
+                </label>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIrDryRunErr('');
+                      if (!selectedSource) {
+                        setIrDryRunErr('Nenhum IR carregado no Studio.');
+                        return;
+                      }
+                      try {
+                        const norm = normalizeIrTapsForFlash(selectedSource.taps, 0.95, irHeaderGain);
+                        const plan = buildIrFlashWritePlan(irTargetSlot, norm.record2056);
+                        const eraseFrame = irFlashEraseSectorRequest(irTargetSlot);
+                        setIrDryRunInfo({
+                          slot: plan.slot,
+                          eraseHex: formatHex(eraseFrame),
+                          chunkCount: plan.chunks.length,
+                          peakAfter: norm.peakAfter,
+                          rmsAfter: norm.rmsAfter,
+                          crc16Hex: norm.crc16Hex,
+                          sourceLabel: selectedSource.fileName || selectedSource.name,
+                        });
+                      } catch (err) {
+                        setIrDryRunInfo(null);
+                        setIrDryRunErr(
+                          err instanceof Error ? err.message : 'Falha ao simular pacotes de IR.'
+                        );
+                      }
+                    }}
+                    className="h-9 px-3.5 rounded-lg bg-[#131822] border border-[#36435B] hover:border-cyan-400 text-xs font-semibold text-cyan-200"
+                  >
+                    Dry-Run (Simular Quadros)
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={
+                      !midiConnected ||
+                      readOnlyLock ||
+                      !hardwareReadyForIrWrite ||
+                      !hasSessionBackup ||
+                      !irWriteAckChecked ||
+                      flashBackup.active ||
+                      irFlashBusy ||
+                      !selectedSource
+                    }
+                    onClick={() => {
+                      setIrDryRunErr('');
+                      if (!selectedSource) return;
+                      try {
+                        const norm = normalizeIrTapsForFlash(selectedSource.taps, 0.95, irHeaderGain);
+                        onWriteIrFlashSlot(
+                          irTargetSlot,
+                          norm.record2056,
+                          selectedSource.fileName || selectedSource.name
+                        );
+                      } catch (err) {
+                        setIrDryRunErr(
+                          err instanceof Error ? err.message : 'Falha ao preparar gravação de IR.'
+                        );
+                      }
+                    }}
+                    className="h-9 px-4 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-xs font-bold text-[#0B0E14]"
+                  >
+                    {irFlashBusy ? 'Processando...' : `Gravar IR ${irTargetSlot} no Pedal (1 setor)`}
+                  </button>
+
+                  {(() => {
+                    const blockers: string[] = [];
+                    if (!midiConnected) blockers.push('Conecte o pedal via USB-MIDI');
+                    else {
+                      if (readOnlyLock) blockers.push('Desative a Trava Somente-Leitura no topo da aba');
+                      if (!hardwareReadyForIrWrite)
+                        blockers.push('Confirme 0x2100 = 0x4F06 e irBase = 0x69000 (clique em Inspecionar 8 Setores)');
+                      if (!hasSessionBackup)
+                        blockers.push('Execute a Inspeção de 8 Setores ou o Backup da Flash nesta sessão');
+                      if (!irWriteAckChecked) blockers.push('Marque a caixa de confirmação acima');
+                      if (flashBackup.active || irFlashBusy) blockers.push('Aguarde a leitura/operação atual terminar');
+                      if (!selectedSource) blockers.push('Selecione um IR de origem');
+                    }
+                    if (blockers.length === 0) return null;
+                    return (
+                      <span className="text-[11px] text-amber-300">
+                        Bloqueado: {blockers.join(' · ')}.
+                      </span>
+                    );
+                  })()}
+                </div>
+
+                {irDryRunErr && (
+                  <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+                    {irDryRunErr}
+                  </div>
+                )}
+
+                {irDryRunInfo && (
+                  <div className="rounded-lg border border-cyan-500/35 bg-[#131822] px-3 py-2 text-[11px] font-mono-tab space-y-1 text-[#CBD5E1]">
+                    <div className="text-cyan-300 font-bold">
+                      Dry-Run IR {irDryRunInfo.slot} ({irDryRunInfo.sourceLabel}) — 0 bytes enviados
+                    </div>
+                    <div>
+                      Registro 2.056 B · CRC-16 {irDryRunInfo.crc16Hex} · Pico{' '}
+                      {irDryRunInfo.peakAfter.toFixed(4)} · RMS {irDryRunInfo.rmsAfter.toFixed(4)} ·{' '}
+                      {irDryRunInfo.chunkCount} × 0x22 (64 B máx)
+                    </div>
+                    <div className="text-[10px] text-[#8E9BAE] break-all">
+                      Quadro 0x21 (erase 4 KB): {irDryRunInfo.eraseHex}
+                    </div>
+                  </div>
+                )}
+
+                {irWriteStatus && (
+                  <div
+                    className={`rounded-lg border px-3 py-2 text-xs ${
+                      irWriteStatus.ok
+                        ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-200'
+                        : 'border-red-500/45 bg-red-500/10 text-red-200'
+                    }`}
+                  >
+                    {irWriteStatus.message}
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+        );
+      })()}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         {/* 2. COMANDOS REAIS (LEITURA & ESCRITA CONTROLADA) */}

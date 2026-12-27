@@ -790,7 +790,12 @@ export class OrionDspEngine {
     irSlots: CustomIrSlot[]
   ): string {
     const activeIr = irSlots.find((s) => s.slot === preset.cabSlot);
-    const irSig = activeIr ? `${activeIr.slot}:${activeIr.fileName}:${activeIr.sampleRateOriginal}` : 'none';
+    const irHash = activeIr
+      ? `${activeIr.taps[0]?.toFixed(4) ?? 0},${activeIr.taps[8]?.toFixed(4) ?? 0},${activeIr.taps[32]?.toFixed(4) ?? 0},${activeIr.taps[128]?.toFixed(4) ?? 0}`
+      : '0';
+    const irSig = activeIr
+      ? `${activeIr.slot}:${activeIr.isCustomWav ? 1 : 0}:${activeIr.minPhase ? 1 : 0}:${activeIr.energyKeptPct ?? 0}:${activeIr.fileName}:${activeIr.sampleRateOriginal}:${irHash}`
+      : 'none';
     return [
       this.liveInputActive ? `live:${this.liveDeviceId}` : this.customAudioBuffer ? 'custom' : this.activeStyle,
       orion.gateOn ? 1 : 0,

@@ -67,7 +67,7 @@ export const ANALYSIS_SITUATIONS: AnalysisSituation[] = [
       {
         label: 'VERIFICADO',
         title: 'Modo C (Recovery) sempre acessível na ROM',
-        detail: 'FUN_00067718 lê o footswitch C antes de checar a flash. Se o CRC do cabeçalho falhar (FUN_00067b78 entra em loop), desligar e ligar segurando C recupera o pedal via USB Mass Storage (0x301A:0x6800).',
+        detail: 'FUN_00067718 lê o footswitch C antes de checar a flash. Se o CRC do cabeçalho falhar (FUN_00067b78 entra em loop), desligar e ligar segurando C recupera o pedal via USB Mass Storage SCSI (0x301A:0x2800 verificado em hardware 0x4F06 no Linux; notas antigas citavam 0x301A:0x6800).',
         source: 'firmware-novo/docs/plano-firmware-novo.md (Lacuna L2)',
       },
     ],
@@ -320,7 +320,7 @@ export const ANALYSIS_SITUATIONS: AnalysisSituation[] = [
       'Por que o Studio usa plataforma Web (e não C++ desktop), enquanto o firmware interno do pedal exige obrigatoriamente C bare-metal, além dos requisitos técnicos reais no navegador.',
     verdict: 'Web garante portabilidade imediata Windows/Linux/macOS/Android (OTG) com Web Audio + Web MIDI sem compilação cruzada; C bare-metal é exclusivo do firmware no pedal.',
     orionAction:
-      'Manter o Studio 100% Web para edição, áudio 48 kHz e SysEx em tempo real, deixando apenas gravação de flash completa pelo Modo C (SCSI 0x301A:0x6800) e build ARM para utilitários locais.',
+      'Manter o Studio 100% Web para edição, áudio 48 kHz e SysEx em tempo real, deixando apenas gravação de flash completa pelo Modo C (SCSI 0x301A:0x2800 verificado em 0x4F06; notas antigas citavam 0x6800) e build ARM para utilitários locais.',
     specsTable: [
       { label: 'Firmware do Pedal (WS102)', value: 'C bare-metal + ASM ARM', note: 'arm-none-eabi-gcc; C++ padrão (STL/heap) não cabe em 224 KB' },
       { label: 'Navegadores Compatíveis', value: 'Chrome, Edge, Brave, Opera', note: 'Chromium suporta Web MIDI SysEx; Safari/iOS e Firefox NÃO' },

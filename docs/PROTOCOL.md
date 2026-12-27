@@ -26,8 +26,8 @@ Standard MIDI SysEx forbids data bytes with bit 7 set (`>= 0x80`). Raw 8-bit pay
 | --- | --- | --- | --- |
 | `0x11` | Identity Request / Reply | TX / RX | **Allowed** — Mandatory handshake for Cuvave verification |
 | `0x23` | Memory Read (`mem`, `addr`, `len`) | TX / RX | **Allowed** — Used for device info, USB loopback, `mem 5` bank read, and Flash/Data backup |
-| `0x22` | Memory Write (`mem`, `addr`, `payload`) | TX | **Restricted** — Allowed only when `Trava Somente-Leitura` is unlocked for verified `mem 5` live/bank writes and `mem 0 @0x3000` USB Loopback |
-| `0x21` | Flash Erase | — | **Blocked** in `handleSendSysEx` |
+| `0x22` | Memory Write (`mem`, `addr`, `payload`) | TX | **Restricted** — Allowed only when `Trava Somente-Leitura` is unlocked for verified `mem 5` live/bank writes, `mem 0 @0x3000` USB Loopback, and whitelisted single-slot Gate 4 IR flash writes (`33 × 64 B`, `0x69000..0x70FFF`) |
+| `0x21` | Flash Erase (1 × 4 KB sector: `[0, le32(addr), 0x00, 0x10, 0x00]`) | TX | **Whitelisted & Verified on `0x4F06` (Gate 4)** — Raw/manual `0x21` remains blocked in `handleSendSysEx`; permitted **only** inside the controlled single-slot IR writer (`0x69000..0x70FFF`, automatic pre-write 4 KB `.bin` backup + mandatory 4,096 B readback, available in Studio Linear **IR CAB** and **MIDI SysEx**). Verified live on `IR 8 / 0x70000` (CRC-16 `0xAD4E`) and across 3 additional IR slot positions with zero errors (2026-12-27). |
 | `0x24` | Destructive Write / Commit | — | **Blocked** in `handleSendSysEx` |
 
 ---

@@ -901,6 +901,93 @@ export function flashDataReadMem0Request(flashAddr: number, len: number): number
   return readRequest(0, flashAddr >>> 0, len);
 }
 
+// Portão 4 (autorizado em 2026-12-27): builders e validadores estritos
+// EXCLUSIVAMENTE para 1 setor de IR por vez em mem 0 (0x69000..0x70FFF).
+// O opcode 0x24 e qualquer endereço fora de 0x69000..0x70FFF permanecem bloqueados.
+export const IR_FLASH_GUARD = {
+  baseAddr: 0x69000,
+  slotCount: 8,
+  sectorStride: 0x1000,
+  recordLen: 2056,
+  endExclusive: 0x71000,
+  maxWriteChunk: 64,
+} as const;
+
+export function irFlashEraseSectorRequest(slot: number): number[] {
+  if (!Number.isInteger(slot) || slot < 1 || slot > IR_FLASH_GUARD.slotCount) {
+    throw new Error(`Slot de IR inválido para erase (${slot}): esperado 1..8`);
+  }
+  const addr = IR_FLASH_GUARD.baseAddr + (slot - 1) * IR_FLASH_GUARD.sectorStride;
+  return frame(0x21, [
+    0,
+    ...le32(addr),
+    IR_FLASH_GUARD.sectorStride & 0xff,
+    (IR_FLASH_GUARD.sectorStride >> 8) & 0xff,
+    (IR_FLASH_GUARD.sectorStride >> 16) & 0xff,
+  ]);
+}
+
+export function irFlashWriteChunkRequest(
+  slot: number,
+  localOffset: number,
+  chunk: Uint8Array | number[]
+): number[] {
+  if (!Number.isInteger(slot) || slot < 1 || slot > IR_FLASH_GUARD.slotCount) {
+    throw new Error(`Slot de IR inválido para escrita (${slot}): esperado 1..8`);
+  }
+  const len = chunk?.length ?? 0;
+  if (
+    !Number.isInteger(localOffset) ||
+    localOffset < 0 ||
+    len < 1 ||
+    len > IR_FLASH_GUARD.maxWriteChunk ||
+    localOffset + len > IR_FLASH_GUARD.recordLen
+  ) {
+    throw new Error(
+      `Chunk de IR fora dos limites seguros (offset=${localOffset}, len=${len}, max=${IR_FLASH_GUARD.recordLen})`
+    );
+  }
+  const addr = IR_FLASH_GUARD.baseAddr + (slot - 1) * IR_FLASH_GUARD.sectorStride + localOffset;
+  return frame(0x22, [
+    0,
+    ...le32(addr),
+    len & 0xff,
+    0,
+    0,
+    ...Array.from(chunk, (b) => b & 0xff),
+  ]);
+}
+
+export function isWhitelistedIrFlashEraseFrame(bytes: number[]): boolean {
+  const parsed = parseSysEx(bytes);
+  if (!parsed || parsed.type !== 0x21 || parsed.content.length !== 8) return false;
+  const c = parsed.content;
+  const mem = c[0] & 0xff;
+  const addr = (c[1] | (c[2] << 8) | (c[3] << 16) | (c[4] << 24)) >>> 0;
+  const len = (c[5] | (c[6] << 8) | (c[7] << 16)) >>> 0;
+  return (
+    mem === 0 &&
+    addr >= IR_FLASH_GUARD.baseAddr &&
+    addr + IR_FLASH_GUARD.sectorStride <= IR_FLASH_GUARD.endExclusive &&
+    (addr - IR_FLASH_GUARD.baseAddr) % IR_FLASH_GUARD.sectorStride === 0 &&
+    len === IR_FLASH_GUARD.sectorStride
+  );
+}
+
+export function isWhitelistedIrFlashWriteFrame(bytes: number[]): boolean {
+  const parsed = parseSysEx(bytes);
+  if (!parsed || parsed.type !== 0x22 || parsed.content.length < 9) return false;
+  const c = parsed.content;
+  const mem = c[0] & 0xff;
+  const addr = (c[1] | (c[2] << 8) | (c[3] << 16) | (c[4] << 24)) >>> 0;
+  const len = (c[5] | (c[6] << 8) | (c[7] << 16)) >>> 0;
+  if (mem !== 0 || len < 1 || len > IR_FLASH_GUARD.maxWriteChunk) return false;
+  if (c.length !== 8 + len) return false;
+  if (addr < IR_FLASH_GUARD.baseAddr || addr >= IR_FLASH_GUARD.endExclusive) return false;
+  const localOff = (addr - IR_FLASH_GUARD.baseAddr) % IR_FLASH_GUARD.sectorStride;
+  return localOff + len <= IR_FLASH_GUARD.recordLen;
+}
+
 // Leitura somente-leitura dos 3 presets de fabrica atuais na RAM (mem 5 @ 0x80CBB8, 48 B)
 export function presetBankReadMem5Request(): number[] {
   return readRequest(5, 0, 48);

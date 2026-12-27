@@ -383,6 +383,43 @@ describe('mem 5 factory bank (A/B/C) encode/decode & guards', () => {
       const decoded = decodeFactory16Preset(Array.from(encoded), 0);
       assert.equal(Math.round(((decoded.modRate - 20) / 65) * 6), step);
     }
+
+    for (let step = 0; step <= 6; step++) {
+      const p = {
+        ...cb2DefaultPreset(0),
+        modTipo: 5 as const,
+        modRate: Math.round(20 + (step / 6) * 65),
+        ativos: 1 | 4,
+      };
+      const encoded = encodeFactory16Preset(p);
+      assert.equal(encoded[8], 6 - step);
+      const decoded = decodeFactory16Preset(Array.from(encoded), 0);
+      assert.equal(Math.round(((decoded.modRate - 20) / 65) * 6), step);
+    }
+
+    for (let step = 0; step <= 31; step++) {
+      const p = {
+        ...cb2DefaultPreset(0),
+        dlyTimeMs: Math.round((2400 + step * 450) / 48),
+      };
+      const encoded = encodeFactory16Preset(p);
+      assert.equal(encoded[6], step);
+      const decoded = decodeFactory16Preset(Array.from(encoded), 0);
+      assert.equal(Math.round((decoded.dlyTimeMs * 48 - 2400) / 450), step);
+    }
+
+    for (let pct = 0; pct <= 100; pct++) {
+      const p = {
+        ...cb2DefaultPreset(0),
+        dlyFb: pct,
+        dlyMix: pct,
+        ativos: pct > 0 ? 1 | 8 : 1,
+      };
+      const encoded = encodeFactory16Preset(p);
+      const decoded = decodeFactory16Preset(Array.from(encoded), 0);
+      assert.equal(decoded.dlyFb, pct);
+      assert.equal(decoded.dlyMix, pct);
+    }
   });
 });
 

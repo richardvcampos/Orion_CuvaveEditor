@@ -47,6 +47,16 @@ import {
   getHardwareProfile,
 } from './core/hardwareRegistry';
 import {
+  IR_FLASH_MAP,
+  analyzeIrFlashBinary,
+  buildIrDumpManifest,
+  buildIrFlashWritePlan,
+  inspectIrFlashRegion,
+  verifyIrSectorReadback,
+  type IrFlashBinaryValidationReport,
+  type IrFlashInspectionReport,
+} from './core/irFlashPrep';
+import {
   AMP_MODELS,
   CB2_CTRL,
   DEVICE_INFO_ADDR,
@@ -78,9 +88,13 @@ import {
   flashReadMem4Request,
   formatHex,
   identityRequest,
+  irFlashEraseSectorRequest,
+  irFlashWriteChunkRequest,
   isCuvaveAudioInput,
   isCuvaveIdentityResponse,
   isCuvaveMidiPortName,
+  isWhitelistedIrFlashEraseFrame,
+  isWhitelistedIrFlashWriteFrame,
   mem5LiveWritePresetRequest,
   mem5SaveBankRequest,
   mergeSlotIntoBank48,
@@ -266,6 +280,20 @@ export default function App() {
   const [deviceInfo, setDeviceInfo] = useState<DeviceInfo20 | null>(null);
   const [usbLoopback, setUsbLoopback] = useState<boolean | null>(null);
   const [usbLoopbackBusy, setUsbLoopbackBusy] = useState(false);
+  const [irFlashReport, setIrFlashReport] = useState<IrFlashInspectionReport | null>(null);
+  const [irFlashBinaryReport, setIrFlashBinaryReport] =
+    useState<IrFlashBinaryValidationReport | null>(null);
+  const [irFlashBusy, setIrFlashBusy] = useState(false);
+  const [irWriteStatus, setIrWriteStatus] = useState<{
+    slot: number;
+    ok: boolean;
+    message: string;
+  } | null>(null);
+  const [lastIrSlotBackup, setLastIrSlotBackup] = useState<{
+    slot: number;
+    crc16Hex: string;
+    savedAt: string;
+  } | null>(null);
 
   const midiAccessRef = useRef<MIDIAccess | null>(null);
   const midiInputRef = useRef<MIDIInput | null>(null);
@@ -282,6 +310,13 @@ export default function App() {
     resolve: (status: number | null) => void;
   } | null>(null);
   const backupAbortRef = useRef(false);
+  const irFlashBytesRef = useRef<Uint8Array | null>(null);
+  const lastIrSlotBackupRef = useRef<{
+    slot: number;
+    sectorBytes: Uint8Array;
+    crc16Hex: string;
+    savedAt: string;
+  } | null>(null);
   const logSeqRef = useRef(1);
   const tapTimesRef = useRef<number[]>([]);
   const selectedAudioInputIdRef = useRef('');
@@ -1606,6 +1641,108 @@ export default function App() {
     }
   }, [midiConnected, requestReadChunk, appendMidiLog]);
 
+  const handleInspectIrFlashRegion = useCallback(async () => {
+    if (!midiConnected) {
+      setFlashBackup((s) => ({
+        ...s,
+        error: 'Conecte o pedal via USB-MIDI antes de inspecionar os setores de IR.',
+      }));
+      return;
+    }
+    backupAbortRef.current = false;
+    setIrFlashBusy(true);
+    const total = IR_FLASH_MAP.totalSpanBytes;
+    const out = new Uint8Array(total);
+    setFlashBackup((s) => ({
+      ...s,
+      active: true,
+      kind: 'ir_prep',
+      phase: 'Inspecionando 8 setores de IR (0x69000..0x70FFF via 0x23 somente-leitura)...',
+      bytesDone: 0,
+      bytesTotal: total,
+      error: '',
+    }));
+    appendMidiLog(
+      'INFO',
+      'Iniciando inspeção P3 somente-leitura dos 8 setores de IR (0x69000..0x70FFF · 32 KB via 0x23)...'
+    );
+    try {
+      let activeInfo = deviceInfo;
+      if (!activeInfo) {
+        try {
+          const raw20 = await requestReadChunk(deviceInfoReadRequest(), 0, DEVICE_INFO_ADDR, 20);
+          activeInfo = decodeDeviceInfo20(raw20);
+          if (activeInfo) {
+            setDeviceInfo(activeInfo);
+          }
+        } catch {
+          // Segue sem 0x2100; o relatório sinaliza a ausência.
+        }
+      }
+      for (let off = 0; off < total; off += FLASH_BACKUP.chunk) {
+        if (backupAbortRef.current) {
+          throw new Error('Cancelado pelo usuário.');
+        }
+        const len = Math.min(FLASH_BACKUP.chunk, total - off);
+        const flashAddr = IR_FLASH_MAP.baseAddr + off;
+        const chunk = await requestReadChunk(flashDataReadMem0Request(flashAddr, len), 0, flashAddr, len);
+        out.set(chunk, off);
+        if (off % (FLASH_BACKUP.chunk * 4) === 0 || off + len === total) {
+          setFlashBackup((s) => ({ ...s, bytesDone: off + len }));
+        }
+      }
+      const report = inspectIrFlashRegion(out, activeInfo);
+      const binReport = analyzeIrFlashBinary(out);
+      irFlashBytesRef.current = out;
+      setIrFlashReport(report);
+      setIrFlashBinaryReport(binReport);
+      appendMidiLog(
+        'RX',
+        `Inspeção P3 IR concluída: ${report.populatedCount} ocupados, ${report.blankCount} vazios, ${report.unexpectedTailCount} cauda inesperada (CRC-16 ${report.crc16Hex}).`
+      );
+      appendMidiLog(
+        binReport.allSlotsValidFormat ? 'RX' : 'ERR',
+        `Validação binária P3 (512 float32): ${binReport.summary}`
+      );
+      if (report.warnings.length > 0) {
+        report.warnings.forEach((w) => appendMidiLog('ERR', `Alerta P3: ${w}`));
+      }
+      setFlashBackup((s) => ({
+        ...s,
+        active: false,
+        kind: null,
+        phase: 'Inspeção de IR (0x69000..0x70FFF) concluída — somente leitura',
+        bytesDone: total,
+      }));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Falha ao inspecionar setores de IR';
+      appendMidiLog('ERR', `Inspeção P3 falhou: ${msg}`);
+      setFlashBackup((s) => ({ ...s, active: false, kind: null, error: msg }));
+    } finally {
+      setIrFlashBusy(false);
+    }
+  }, [midiConnected, deviceInfo, requestReadChunk, appendMidiLog]);
+
+  const handleExportIrFlashDump = useCallback(async () => {
+    const raw = irFlashBytesRef.current;
+    if (!raw || !irFlashReport) return;
+    try {
+      const sha256Hex = await computeSha256Hex(raw);
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      const binName = `cubebaby-ir-flash-0x69000-${stamp}.bin`;
+      triggerDownload(binName, raw.slice().buffer, 'application/octet-stream');
+      triggerDownload(
+        `cubebaby-ir-flash-0x69000-${stamp}.manifest.json`,
+        buildIrDumpManifest(irFlashReport, sha256Hex),
+        'application/json'
+      );
+      appendMidiLog('INFO', `Dump IR P3 exportado: ${binName} (SHA-256 ${sha256Hex.slice(0, 16)}...)`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Falha ao exportar dump IR';
+      appendMidiLog('ERR', msg);
+    }
+  }, [irFlashReport, appendMidiLog]);
+
   const handleRunFullFlashBackup = useCallback(async () => {
     if (!midiConnected) {
       setFlashBackup((s) => ({
@@ -1929,6 +2066,296 @@ export default function App() {
       midiAckWaiterRef.current = entry;
     });
   }, []);
+
+  const handleWriteIrFlashSlot = useCallback(
+    async (
+      slotNum: number,
+      record2056: Uint8Array,
+      sourceLabel: string,
+      opts?: { requireFullSessionBackup?: boolean }
+    ) => {
+      const out = midiOutputRef.current;
+      if (!midiConnected || !out) {
+        setIrWriteStatus({
+          slot: slotNum,
+          ok: false,
+          message: 'Conecte o pedal Cube Baby via USB-MIDI antes de gravar.',
+        });
+        return;
+      }
+      if (readOnlyLock) {
+        setIrWriteStatus({
+          slot: slotNum,
+          ok: false,
+          message: 'Trava Somente-Leitura ativa. Destrave o pedal antes de gravar.',
+        });
+        return;
+      }
+      if (pedalBankBusyRef.current || irFlashBusy) {
+        setIrWriteStatus({
+          slot: slotNum,
+          ok: false,
+          message: 'Aguarde a operação MIDI atual terminar.',
+        });
+        return;
+      }
+      let activeInfo = deviceInfo;
+      if (!activeInfo) {
+        try {
+          const raw20 = await requestReadChunk(deviceInfoReadRequest(), 0, DEVICE_INFO_ADDR, 20);
+          activeInfo = decodeDeviceInfo20(raw20);
+          if (activeInfo) setDeviceInfo(activeInfo);
+        } catch {
+          activeInfo = null;
+        }
+      }
+      if (!activeInfo || activeInfo.chipId !== 0x4f06 || activeInfo.irBase !== IR_FLASH_MAP.baseAddr) {
+        setIrWriteStatus({
+          slot: slotNum,
+          ok: false,
+          message:
+            'Gravação bloqueada: exige hardware verificado 0x4F06 com IR Base 0x69000 (leia 0x2100 primeiro).',
+        });
+        return;
+      }
+      const requireFull = opts?.requireFullSessionBackup ?? true;
+      if (requireFull && !flashBackup.lastBackup && !irFlashReport) {
+        setIrWriteStatus({
+          slot: slotNum,
+          ok: false,
+          message:
+            'Backup prévio obrigatório: rode o Backup da Flash ou a Inspeção de 8 Setores antes de gravar.',
+        });
+        return;
+      }
+
+      let plan;
+      try {
+        plan = buildIrFlashWritePlan(slotNum, record2056);
+      } catch (err) {
+        setIrWriteStatus({
+          slot: slotNum,
+          ok: false,
+          message: err instanceof Error ? err.message : 'Plano de gravação inválido.',
+        });
+        return;
+      }
+
+      const eraseFrame = irFlashEraseSectorRequest(plan.slot);
+      if (!isWhitelistedIrFlashEraseFrame(eraseFrame)) {
+        appendMidiLog('ERR', `Abortado: quadro 0x21 fora da whitelist para IR ${plan.slot}.`);
+        setIrWriteStatus({
+          slot: plan.slot,
+          ok: false,
+          message: 'Abortado pela trava de segurança: quadro 0x21 fora da whitelist.',
+        });
+        return;
+      }
+
+      const beforeUnloadHandler = (e: BeforeUnloadEvent) => {
+        e.preventDefault();
+        e.returnValue = '';
+      };
+
+      pedalBankBusyRef.current = true;
+      setIrFlashBusy(true);
+      setIrWriteStatus(null);
+      window.addEventListener('beforeunload', beforeUnloadHandler);
+
+      const sectorBackup = new Uint8Array(IR_FLASH_MAP.sectorStride);
+      const readback = new Uint8Array(IR_FLASH_MAP.sectorStride);
+      const totalProgress = IR_FLASH_MAP.sectorStride + IR_FLASH_MAP.recordLen + IR_FLASH_MAP.sectorStride;
+      let done = 0;
+
+      try {
+        setFlashBackup((s) => ({
+          ...s,
+          active: true,
+          kind: 'ir_prep',
+          phase: `IR ${plan.slot}: 1/4 backup automático do setor 0x${plan.sectorAddr.toString(16).toUpperCase()}...`,
+          bytesDone: 0,
+          bytesTotal: totalProgress,
+          error: '',
+        }));
+
+        // 1) Backup obrigatório de 4 KB do setor alvo
+        for (let off = 0; off < IR_FLASH_MAP.sectorStride; off += FLASH_BACKUP.chunk) {
+          const len = Math.min(FLASH_BACKUP.chunk, IR_FLASH_MAP.sectorStride - off);
+          const addr = plan.sectorAddr + off;
+          const chunk = await requestReadChunk(flashDataReadMem0Request(addr, len), 0, addr, len);
+          sectorBackup.set(chunk, off);
+          done += len;
+          if (off % (FLASH_BACKUP.chunk * 4) === 0 || off + len === IR_FLASH_MAP.sectorStride) {
+            setFlashBackup((s) => ({ ...s, bytesDone: done }));
+          }
+        }
+        const bkpCrc = `0x${crc16CcittFalse(sectorBackup).toString(16).toUpperCase().padStart(4, '0')}`;
+        const savedAt = new Date().toISOString();
+        lastIrSlotBackupRef.current = {
+          slot: plan.slot,
+          sectorBytes: sectorBackup.slice(),
+          crc16Hex: bkpCrc,
+          savedAt,
+        };
+        setLastIrSlotBackup({ slot: plan.slot, crc16Hex: bkpCrc, savedAt });
+        const stamp = savedAt.replace(/[:.]/g, '-').slice(0, 19);
+        const bkpName = `cubebaby-ir-slot${plan.slot}-backup-${stamp}.bin`;
+        triggerDownload(bkpName, sectorBackup.slice().buffer, 'application/octet-stream');
+        appendMidiLog(
+          'INFO',
+          `Backup pré-gravação salvo: ${bkpName} (CRC-16 ${bkpCrc}) — iniciando erase 0x21 de IR ${plan.slot}.`
+        );
+
+        await new Promise((r) => window.setTimeout(r, 120));
+
+        // 2) Erase de exatamente 1 setor de 4 KB (0x21 whitelisted)
+        setFlashBackup((s) => ({
+          ...s,
+          phase: `IR ${plan.slot}: 2/4 apagando setor 0x${plan.sectorAddr.toString(16).toUpperCase()} (0x21 · 4 KB)...`,
+        }));
+        const eraseAckPromise = waitForMidiAck(2500);
+        out.send(eraseFrame);
+        appendMidiLog(
+          'TX',
+          `0x21 Erase Setor IR ${plan.slot} (0x${plan.sectorAddr.toString(16).toUpperCase()} · 4 KB)`,
+          formatHex(eraseFrame)
+        );
+        const eraseAck = await eraseAckPromise;
+        if (eraseAck !== null && eraseAck !== 0) {
+          throw new Error(
+            `O pedal recusou o erase 0x21 do IR ${plan.slot} (ACK 0x${eraseAck
+              .toString(16)
+              .toUpperCase()
+              .padStart(2, '0')}). Nenhum byte de IR foi gravado.`
+          );
+        }
+        appendMidiLog(
+          eraseAck === 0 ? 'RX' : 'INFO',
+          eraseAck === 0
+            ? `ACK 0x00 recebido para erase 0x21 (IR ${plan.slot}).`
+            : `Sem ACK explícito no timeout de 2,5 s para 0x21 (aguardando 250 ms e prosseguindo com verificação via readback).`
+        );
+        await new Promise((r) => window.setTimeout(r, 250));
+
+        // 3) Escrita de 2.056 B em 33 chunks de até 64 B (0x22 whitelisted)
+        setFlashBackup((s) => ({
+          ...s,
+          phase: `IR ${plan.slot}: 3/4 gravando ${plan.chunks.length} pacotes (${sourceLabel})...`,
+        }));
+        for (const chunk of plan.chunks) {
+          const wFrame = irFlashWriteChunkRequest(plan.slot, chunk.offset, chunk.data);
+          if (!isWhitelistedIrFlashWriteFrame(wFrame)) {
+            throw new Error(`Abortado: chunk ${chunk.index} fora da whitelist segura.`);
+          }
+          const ackPromise = waitForMidiAck(900);
+          out.send(wFrame);
+          const ack = await ackPromise;
+          if (ack !== null && ack !== 0) {
+            throw new Error(
+              `Erro na gravação do chunk ${chunk.index + 1}/${plan.chunks.length} (offset ${
+                chunk.offset
+              }, ACK 0x${ack.toString(16).toUpperCase().padStart(2, '0')}). Use "Restaurar Backup do Slot ${
+                plan.slot
+              }".`
+            );
+          }
+          done += chunk.data.length;
+          if (chunk.index % 4 === 0 || chunk.index === plan.chunks.length - 1) {
+            setFlashBackup((s) => ({ ...s, bytesDone: done }));
+          }
+          await new Promise((r) => window.setTimeout(r, 35));
+        }
+
+        await new Promise((r) => window.setTimeout(r, 220));
+
+        // 4) Readback obrigatório de 4.096 B + comparação byte a byte
+        setFlashBackup((s) => ({
+          ...s,
+          phase: `IR ${plan.slot}: 4/4 conferindo readback byte a byte (4.096 B via 0x23)...`,
+        }));
+        for (let off = 0; off < IR_FLASH_MAP.sectorStride; off += FLASH_BACKUP.chunk) {
+          const len = Math.min(FLASH_BACKUP.chunk, IR_FLASH_MAP.sectorStride - off);
+          const addr = plan.sectorAddr + off;
+          const chunk = await requestReadChunk(flashDataReadMem0Request(addr, len), 0, addr, len);
+          readback.set(chunk, off);
+          done += len;
+          if (off % (FLASH_BACKUP.chunk * 4) === 0 || off + len === IR_FLASH_MAP.sectorStride) {
+            setFlashBackup((s) => ({ ...s, bytesDone: done }));
+          }
+        }
+
+        const check = verifyIrSectorReadback(record2056, readback);
+        if (!check.ok) {
+          const detail =
+            check.recordMismatches > 0
+              ? `${check.recordMismatches} byte(s) divergentes (1º no offset ${
+                  check.firstMismatchOffset
+                }: enviado 0x${(check.expectedByte ?? 0)
+                  .toString(16)
+                  .toUpperCase()
+                  .padStart(2, '0')} vs lido 0x${(check.actualByte ?? 0)
+                  .toString(16)
+                  .toUpperCase()
+                  .padStart(2, '0')})`
+              : `${check.tailNonBlankBytes} B ocupados na cauda (2056..4095)`;
+          const msg = `Readback divergente em IR ${plan.slot}: ${detail}. O backup prévio (${bkpCrc}) está pronto para restauração.`;
+          appendMidiLog('ERR', msg);
+          setIrWriteStatus({ slot: plan.slot, ok: false, message: msg });
+          setFlashBackup((s) => ({ ...s, active: false, kind: null, error: msg }));
+          return;
+        }
+
+        // Atualiza relatório de 32 KB em memória, se já tiver sido lido nesta sessão
+        if (irFlashBytesRef.current && irFlashBytesRef.current.length === IR_FLASH_MAP.totalSpanBytes) {
+          const updated = irFlashBytesRef.current.slice();
+          updated.set(readback, (plan.slot - 1) * IR_FLASH_MAP.sectorStride);
+          irFlashBytesRef.current = updated;
+          setIrFlashReport(inspectIrFlashRegion(updated, deviceInfo));
+          setIrFlashBinaryReport(analyzeIrFlashBinary(updated));
+        }
+
+        const okMsg = `IR ${plan.slot} (0x${plan.sectorAddr.toString(16).toUpperCase()}) gravado e confirmado byte a byte (2.056/2.056 B · cauda livre · CRC-16 ${check.readbackCrc16Hex}). Backup anterior: ${bkpCrc}.`;
+        appendMidiLog('RX', okMsg);
+        setIrWriteStatus({ slot: plan.slot, ok: true, message: okMsg });
+        setFlashBackup((s) => ({
+          ...s,
+          active: false,
+          kind: null,
+          phase: `IR ${plan.slot} gravado e verificado byte a byte`,
+          bytesDone: totalProgress,
+          error: '',
+        }));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : `Falha ao gravar IR ${plan.slot}.`;
+        appendMidiLog('ERR', msg);
+        setIrWriteStatus({ slot: plan.slot, ok: false, message: msg });
+        setFlashBackup((s) => ({ ...s, active: false, kind: null, error: msg }));
+      } finally {
+        midiAckWaiterRef.current = null;
+        window.removeEventListener('beforeunload', beforeUnloadHandler);
+        pedalBankBusyRef.current = false;
+        setIrFlashBusy(false);
+      }
+    },
+    [
+      midiConnected,
+      readOnlyLock,
+      deviceInfo,
+      flashBackup.lastBackup,
+      irFlashReport,
+      irFlashBusy,
+      requestReadChunk,
+      waitForMidiAck,
+      appendMidiLog,
+    ]
+  );
+
+  const handleRestoreIrSlotBackup = useCallback(async () => {
+    const bkp = lastIrSlotBackupRef.current;
+    if (!bkp) return;
+    const record2056 = bkp.sectorBytes.slice(0, IR_FLASH_MAP.recordLen);
+    await handleWriteIrFlashSlot(bkp.slot, record2056, `Restauração backup ${bkp.crc16Hex}`);
+  }, [handleWriteIrFlashSlot]);
 
   const flashSaveStatus = useCallback((label: string, durationMs = 1800) => {
     setSaveStatus(label);
@@ -2448,6 +2875,15 @@ export default function App() {
             onRevertSlotFromPedal={lastPedalBank ? handleRevertSlotFromPedal : undefined}
             onImportBankFile={(f) => void handleImportBankFile(f)}
             locale={locale}
+            irFlashBusy={irFlashBusy}
+            irWriteStatus={irWriteStatus}
+            lastIrSlotBackup={lastIrSlotBackup}
+            onWriteIrFlashSlot={(slotNum, rec, label) =>
+              void handleWriteIrFlashSlot(slotNum, rec, label, {
+                requireFullSessionBackup: false,
+              })
+            }
+            onRestoreIrSlotBackup={() => void handleRestoreIrSlotBackup()}
           />
         )}
 
@@ -2514,6 +2950,18 @@ export default function App() {
               onReadPedalBankMem5={() => void handleReadPedalBankMem5()}
               pedalBankBusy={pedalBankBusy}
               pedalBankMsg={pedalBankMsg}
+              irFlashReport={irFlashReport}
+              irFlashBinaryReport={irFlashBinaryReport}
+              irFlashBusy={irFlashBusy}
+              onInspectIrFlash={() => void handleInspectIrFlashRegion()}
+              onExportIrFlashDump={() => void handleExportIrFlashDump()}
+              irSlots={irSlots}
+              irWriteStatus={irWriteStatus}
+              lastIrSlotBackup={lastIrSlotBackup}
+              onWriteIrFlashSlot={(slotNum, rec, label) =>
+                void handleWriteIrFlashSlot(slotNum, rec, label)
+              }
+              onRestoreIrSlotBackup={() => void handleRestoreIrSlotBackup()}
             />
           )}
         </Suspense>

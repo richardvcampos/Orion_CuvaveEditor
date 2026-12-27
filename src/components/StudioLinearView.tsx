@@ -32,6 +32,7 @@ import {
   type SlotDiffSummary,
 } from '../core/protocol';
 import { TRANSLATIONS, type Locale } from '../core/i18n';
+import { normalizeIrTapsForFlash } from '../core/irFlashPrep';
 import {
   decodeWavTo512Taps,
   type AudioDiagnostics,
@@ -104,6 +105,11 @@ interface StudioLinearViewProps {
   onRevertSlotFromPedal?: (targetSlot: 0 | 1 | 2) => void;
   onImportBankFile: (file: File) => void;
   locale?: Locale;
+  irFlashBusy?: boolean;
+  irWriteStatus?: { slot: number; ok: boolean; message: string } | null;
+  lastIrSlotBackup?: { slot: number; crc16Hex: string; savedAt: string } | null;
+  onWriteIrFlashSlot?: (slotNum: number, record2056: Uint8Array, sourceLabel: string) => void;
+  onRestoreIrSlotBackup?: () => void;
 }
 
 const CORE_TO_KEY: Record<CoreBlockId, Exclude<StudioBlockKey, 'input' | 'prefx' | 'drive'>> = {
@@ -165,6 +171,11 @@ export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
   onRevertSlotFromPedal,
   onImportBankFile,
   locale = 'pt-BR',
+  irFlashBusy = false,
+  irWriteStatus = null,
+  lastIrSlotBackup = null,
+  onWriteIrFlashSlot,
+  onRestoreIrSlotBackup,
 }) => {
   const t = TRANSLATIONS[locale];
   const [selectedBlock, setSelectedBlock] = useState<StudioBlockKey>('amp');
@@ -1788,10 +1799,76 @@ export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
                 </div>
               )}
 
-              <p className="text-xs text-[#8E9BAE]">
-                No hardware real, cada IR ocupa 2.056 B na flash (<span className="font-mono-tab">0x69000..0x70FFF</span>) e
-                consome ~1.241 µs no Núcleo 1 (convolução 512 pontos mono).
-              </p>
+              {onWriteIrFlashSlot && activePreset.cabSlot >= 1 && activeIrObj ? (
+                <div className="bg-[#0B0E14] border border-amber-500/35 rounded-lg px-3 py-2.5 space-y-2">
+                  <button
+                    type="button"
+                    disabled={!midiConnected || readOnlyLock || irFlashBusy}
+                    onClick={() => {
+                      setIrUploadMsg('');
+                      try {
+                        const norm = normalizeIrTapsForFlash(activeIrObj.taps, 0.95, 0.7);
+                        onWriteIrFlashSlot(
+                          activeIrObj.slot,
+                          norm.record2056,
+                          activeIrObj.fileName || activeIrObj.name
+                        );
+                      } catch (err) {
+                        setIrUploadMsg(
+                          err instanceof Error ? err.message : 'Falha ao preparar IR para o pedal.'
+                        );
+                      }
+                    }}
+                    className="w-full py-2 px-3 rounded-lg bg-emerald-500/20 border border-emerald-500/60 hover:bg-emerald-500/30 disabled:opacity-40 text-emerald-200 font-semibold text-xs flex items-center justify-center gap-2"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    {irFlashBusy
+                      ? 'Fazendo backup e gravando...'
+                      : `Gravar no Pedal (IR ${activeIrObj.slot} · 0x${(
+                          0x69000 +
+                          (activeIrObj.slot - 1) * 0x1000
+                        )
+                          .toString(16)
+                          .toUpperCase()})`}
+                  </button>
+
+                  <p className="text-[11px] text-[#8E9BAE] leading-snug">
+                    {!midiConnected
+                      ? 'Conecte o Cube Baby para gravar no hardware. Até lá, o .wav atua só no monitor do navegador.'
+                      : readOnlyLock
+                      ? 'Destrave o pedal (Somente-Leitura ativa) para gravar este IR na flash.'
+                      : `Sobrescreve apenas o IR ${activeIrObj.slot}: salva backup automático de 4 KB (.bin) antes e confere byte a byte.`}
+                  </p>
+
+                  {lastIrSlotBackup && onRestoreIrSlotBackup && (
+                    <button
+                      type="button"
+                      disabled={!midiConnected || readOnlyLock || irFlashBusy}
+                      onClick={onRestoreIrSlotBackup}
+                      className="w-full py-1.5 px-2.5 rounded-lg bg-cyan-500/10 border border-cyan-500/40 hover:border-cyan-400 disabled:opacity-40 text-cyan-200 text-[11px] font-semibold flex items-center justify-center gap-1.5"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      Restaurar Backup IR {lastIrSlotBackup.slot} ({lastIrSlotBackup.crc16Hex})
+                    </button>
+                  )}
+
+                  {irWriteStatus && (
+                    <div
+                      className={`text-[11px] rounded-md border px-2.5 py-1.5 leading-snug ${
+                        irWriteStatus.ok
+                          ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-200'
+                          : 'border-red-500/45 bg-red-500/10 text-red-200'
+                      }`}
+                    >
+                      {irWriteStatus.message}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="text-[11px] text-[#8E9BAE] bg-[#0B0E14] border border-[#252E3F] rounded-lg px-3 py-2">
+                  Selecione um slot <strong className="text-[#CBD5E1]">IR 1..8</strong> para gravar no Cube Baby físico.
+                </div>
+              )}
             </div>
 
             <div className="lg:col-span-8 flex flex-col justify-between gap-4">
@@ -2076,6 +2153,12 @@ export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
                   </>
                 )}
               </div>
+
+              <p className="text-[11px] text-[#8E9BAE]">
+                No pedal (<span className="font-mono-tab text-cyan-300">mem 5</span>): apenas o tipo
+                (Chorus/Phaser) e <span className="font-mono-tab text-[#F1F5F9]">Rate (0/6–6/6)</span> são
+                gravados. Depth, Mix, Feedback e LFO atuam apenas no áudio local.
+              </p>
             </div>
           </div>
         )}
@@ -2219,16 +2302,31 @@ export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
                     accent="emerald"
                   />
                 ) : (
-                  <Knob
-                    label="Time"
-                    value={activePreset.dlyTimeMs}
-                    min={20}
-                    max={activePreset.dlyFlags & 1 ? 255 : 511}
-                    defaultValue={255}
-                    formatValue={(v) => `${v} ms`}
-                    onChange={(v) => onChangePreset((p) => ({ ...p, dlyTimeMs: v }))}
-                    accent="emerald"
-                  />
+                  (() => {
+                    const timeStep = Math.max(
+                      0,
+                      Math.min(31, Math.round((activePreset.dlyTimeMs * 48 - 2400) / 450))
+                    );
+                    const stepMs = Math.round((2400 + timeStep * 450) / 48);
+                    return (
+                      <Knob
+                        label={`Time · ${stepMs} ms`}
+                        value={timeStep}
+                        min={0}
+                        max={31}
+                        step={1}
+                        defaultValue={22}
+                        formatValue={(v) => `${v}/31`}
+                        onChange={(stepVal) =>
+                          onChangePreset((p) => ({
+                            ...p,
+                            dlyTimeMs: Math.round((2400 + stepVal * 450) / 48),
+                          }))
+                        }
+                        accent="emerald"
+                      />
+                    );
+                  })()
                 )}
                 <Knob
                   label="Feedback"
@@ -2246,12 +2344,12 @@ export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
                   min={0}
                   max={100}
                   defaultValue={25}
-                  formatValue={(v) => `${v}%`}
+                  formatValue={(v) => (v === 0 ? 'OFF (0%)' : `${v}%`)}
                   onChange={(v) =>
                     onChangePreset((p) => ({
                       ...p,
                       dlyMix: v,
-                      ativos: v > 0 && p.dlyMix <= 0 ? p.ativos | 8 : p.ativos,
+                      ativos: v > 0 ? p.ativos | 8 : p.ativos & ~8,
                     }))
                   }
                   accent="emerald"
@@ -2277,6 +2375,13 @@ export const StudioLinearView: React.FC<StudioLinearViewProps> = ({
                   accent="emerald"
                 />
               </div>
+
+              <p className="text-[11px] text-[#8E9BAE]">
+                No pedal (<span className="font-mono-tab text-emerald-300">mem 5</span>):{' '}
+                <span className="font-mono-tab text-[#F1F5F9]">Time (0/31–31/31 · 50–341 ms)</span>,{' '}
+                Feedback e Mix (0–100%) gravam exatamente o valor exibido. Mod Rate/Depth atuam apenas
+                no áudio local.
+              </p>
             </div>
           </div>
         )}
